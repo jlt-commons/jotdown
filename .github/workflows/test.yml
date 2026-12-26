@@ -36,13 +36,13 @@ jobs:
           path-type: inherit
           install: curl unzip
 
-      # The nightly jolt by default; the JOLT_PIN repository variable pins a
-      # release such as v0.8.37.
+      # Pinned to the release matching :jolt/min-version; the JOLT_PIN
+      # repository variable overrides it.
       - name: Install jolt
         env:
           JOLT_PIN: ${{ vars.JOLT_PIN }}
         run: |
-          ver="${JOLT_PIN:-vnightly}"
+          ver="${JOLT_PIN:-v0.8.37}"
           dest="$HOME/.jolt-dist"
           mkdir -p "$dest"
           base="https://github.com/jolt-lang/jolt/releases/download/${ver}/jolt-${ver}-${{ matrix.target }}"
