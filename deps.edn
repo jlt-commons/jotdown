@@ -1,0 +1,14 @@
+{:jolt/min-version "0.8.37"
+ :paths ["src" "resources"]
+ :deps {}
+ :jolt/build {:embed ["resources"]
+              :trace false}
+ :aliases
+ {:test {:extra-paths ["test" "test/resources"]
+         :main-opts ["-m" "jotdown.test-runner"]}
+  :bench {:extra-paths ["bench"]
+          :main-opts ["-m" "jotdown.bench"]}}
+ :tasks
+ {test {:doc "run the tests" :task (jolt "-M:test")}
+  bench {:doc "parse the corpus and time it" :task (jolt "-M:bench")}
+  dist {:doc "build the bench binary" :task (shell "jolt" "build" "-m" "jotdown.bench" "-o" "target/jotdown")}}}
