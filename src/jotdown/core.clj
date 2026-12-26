@@ -3,7 +3,8 @@
   line (`jotdown.blocks`), then each paragraph's text (`jotdown.inline`), every
   node in one arena (`jotdown.tree`), a reply's forms by their markers
   (`jotdown.forms`), what a model is told to write them (`prompt`), and the
-  components of Generative Markdown (`jotdown.widgets`).
+  components of Generative Markdown (`jotdown.widgets`). A document is written
+  out as HTML text (`html`) or as hiccup data (`hiccup`).
 
   ```clojure
   (require '[jotdown.core :as fd])
@@ -17,6 +18,8 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [jotdown.blocks :as blocks]
+            [jotdown.hiccup :as hiccup-render]
+            [jotdown.html :as html-render]
             [jotdown.inline :as inline]
             [jotdown.tree :as tree]
             [jotdown.widgets :as widgets]))
@@ -46,6 +49,22 @@
   logic, values and, when asked, coloured words. Any text is a document."
   [text widgets]
   (widgets/parse-widgets text widgets))
+
+;; ---- Writing a document -------------------------------------------------------
+
+(defn html
+  "The document as HTML text, in the form the CommonMark and GFM specifications
+  print. Raw HTML in the source is passed through as written."
+  [doc]
+  (html-render/render doc))
+
+(defn hiccup
+  "The document as hiccup data: regular Clojure vectors, maps and strings, never
+  HTML text. Returns a vector of the document's top-level nodes, suited to a
+  renderer such as Glimmer. Raw HTML is kept as a string, which a renderer
+  escapes as text."
+  [doc]
+  (hiccup-render/render doc))
 
 ;; ---- Walking a document -------------------------------------------------------
 

@@ -38,6 +38,26 @@ read it with `kind`, `text`, `info`, `dest`, `title`, `name`, `attributes`,
 `list-tight?`, `item-task`, `row-head?`, `cell-align`, `callout`,
 `color-mark?`. `prompt` is the section that teaches a model to write the forms.
 
+## Writing
+
+`html` writes a document as the HTML the specifications print; `hiccup` keeps
+the same elements as plain Clojure data — vectors of `[:tag attrs? children...]`,
+maps and strings — never markup text, so a renderer such as Glimmer can draw it.
+
+```clojure
+(fd/html (fd/parse "# Title\n\n**bold**\n"))
+;;=> "<h1>Title</h1>\n<p><strong>bold</strong></p>\n"
+
+(fd/hiccup (fd/parse "# Title\n\n**bold**\n"))
+;;=> [[:h1 "Title"] [:p [:strong "bold"]]]
+```
+
+`jotdown.hiccup/render` returns the document's top-level nodes as a vector, suited
+to a renderer's children (for example `(into [:vbox] (fd/hiccup doc))`); both
+outputs go through the same tree reading in `jotdown.render`, so node semantics
+live in one place. Raw HTML is passed through by `html` and kept as a string by
+`hiccup`, where a renderer escapes it as text.
+
 ## What it reads
 
 - **CommonMark 0.31.2**: every one of the specification's 652 examples
