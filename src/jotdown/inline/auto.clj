@@ -5,7 +5,7 @@
 
 (defn uri-end
   "`<scheme:…>` at `at`: where it ends, or nil."
-  [^bytes text at n]
+  [^bytes text ^long at ^long n]
   (when (scan/is-ascii-alphabetic (scan/byte-of text (inc at)))
     (let [scheme (fn [c] (or (scan/is-ascii-alphanumeric c) (== c 46) (== c 43) (== c 45)))
           end (loop [end (+ at 2)]
@@ -27,7 +27,7 @@
 
 (defn email-end
   "`<name@host>` at `at`: where it ends, or nil."
-  [^bytes text at n]
+  [^bytes text ^long at ^long n]
   (let [end (loop [end (inc at)]
               (if (and (< end n)
                        (let [c (aget text end)]
@@ -57,7 +57,7 @@
 
 (defn more-closing
   "How many more `)` than `(` `text` from `from` to `to` holds."
-  [^bytes text from to]
+  [^bytes text ^long from ^long to]
   (loop [i from balance 0]
     (if (< i to)
       (recur (inc i) (+ balance (cond (== 41 (aget text i)) 1 (== 40 (aget text i)) -1 :else 0)))

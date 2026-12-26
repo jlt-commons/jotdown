@@ -99,7 +99,7 @@
                                    (some? (closing-brace-str expr 0))
                                    (= (closing-brace-str expr 0) (dec (.length expr))))
                       expr (if braced
-                             (let [inner (subs expr 1 (dec (.length expr)))]
+                             (let [^String inner (subs expr 1 (dec (.length expr)))]
                                (let [s (loop [s 0] (if (and (< s (.length inner)) (scan/is-blank (int (.charAt inner s)))) (recur (inc s)) s))
                                      e (loop [e (.length inner)] (if (and (> e s) (scan/is-blank (int (.charAt inner (dec e))))) (recur (dec e)) e))]
                                  (subs inner s e)))
@@ -160,7 +160,7 @@
           out
           (let [end (attribute-key-end text 0)
                 key (when (pos? end) (subs text 0 end))
-                after (when key (subs text end))]
+                ^String after (when key (subs text end))]
             (if (nil? key)
               out
               (let [[value after]
@@ -179,7 +179,7 @@
 
 ;; A place: `[:under id]` or `[:after id]`.
 (defn- put!
-  [doc node place]
+  [^jotdown.tree.Document doc ^long node place]
   (if (= :under (first place))
     (do (.append doc (second place) node) place)
     (do (.insert-after doc (second place) node) [:after node])))
@@ -187,7 +187,7 @@
 (defn- graft
   "The children of `from` in `sub`, moved into `doc` at `place`: every node of
   `sub` is copied after `doc`'s, its texts after `doc`'s own."
-  [doc sub from place]
+  [^jotdown.tree.Document doc ^jotdown.tree.Document sub ^long from place]
   (let [^bytes src (.source-bytes doc)
         offset (+ (alength src) (.own-length doc))
         ids (.node-count doc)
@@ -195,7 +195,7 @@
         aligns-offset (count (.aligns-vector doc))
         sub-count (.node-count sub)
         ^bytes sub-src (.source-bytes sub)
-        sub-own (.own-buffer sub)]
+        ^jotdown.tree.Buffer sub-own (.own-buffer sub)]
     (.room doc)
     ;; The sub-document's bytes become the document's own text.
     (.write-bytes doc sub-src 0 (alength sub-src))
@@ -236,12 +236,12 @@
 (defn- level
   "`text` read into blocks, its components and blocks of logic each by a parse of
   its own."
-  [^String text scope depth]
+  [^String text scope ^long depth]
   (let [reads {:gfm true :forms true :math true
                :widgets (:catalog scope)
                :within (:within scope)}
-        doc (tree/document text)
-        b (blocks/read doc reads)
+        ^jotdown.tree.Document doc (tree/document text)
+        ^jotdown.blocks.Blocks b (blocks/read doc reads)
         pending (loop [id 0 found []]
                   (if (< id (.node-count doc))
                     (let [tag (.tag doc id)]
@@ -255,38 +255,53 @@
       (block doc id scope depth))
     doc))
 
+(defn- sub-bytes
+  "`bytes` from `from` to `to`, or an empty array outside it."
+  ^bytes [^bytes bytes ^long from ^long to]
+  (if (and (<= 0 from) (<= from to) (<= to (alength bytes)))
+    (Arrays/copyOfRange bytes from to)
+    (byte-array 0)))
+
 (defn- blocks-of
-  "`text` read as blocks, its first line left out when blank and its common
-  indentation taken off."
-  [doc ^String text place scope depth]
+  "`text` (bytes) read as blocks, its first line left out when blank and its
+  common indentation taken off."
+  [^jotdown.tree.Document doc ^bytes text place scope ^long depth]
   (if (>= depth deepest)
     (let [^bytes src (.source-bytes doc)
           start (+ (alength src) (.own-length doc))
-          bytes-of (.getBytes text)]
+          n (alength text)]
       (.room doc)
-      (.write-bytes doc bytes-of 0 (alength bytes-of))
-      (let [node (.make doc (tree/kind :text 0) start (+ start (alength bytes-of)))]
+      (.write-bytes doc text 0 n)
+      (let [node (.make doc (tree/kind :text 0) start (+ start n))]
         (put! doc node place)))
-    (let [first (let [i (.indexOf text "\n")] (if (< i 0) (.length text) i))
-          blank (loop [i first] (if (and (> i 0) (or (= \space (.charAt text (dec i))) (= \tab (.charAt text (dec i))))) (recur (dec i)) (zero? i)))
-          text (if (and blank (< first (.length text))) (subs text (inc first)) text)
-          text (tags/dedent text)
+    (let [n (alength text)
+          first-end (let [i (scan/find-until text 0 n 10)] (if (< i 0) n i))
+          blank (loop [i 0]
+                  (cond
+                    (>= i first-end) true
+                    (let [c (aget text i)] (or (== c 32) (== c 9))) (recur (inc i))
+                    :else false))
+          text (if (and blank (< first-end n))
+                 (sub-bytes text (inc first-end) n)
+                 text)
+          text (tags/dedent (String. text))
           sub (level text scope (inc depth))]
       (graft doc sub 0 place))))
 
 (defn- nested
   "What a component or a branch holds: blocks, or the text of one line."
-  [doc ^String text place scope depth]
-  (if (.contains text "\n")
+  [^jotdown.tree.Document doc ^bytes text place scope ^long depth]
+  (if (>= (scan/find-until text 0 (alength text) 10) 0)
     (blocks-of doc text place scope depth)
-    (let [line (str/trim text)]
+    (let [line (str/trim (String. text))
+          ^bytes line-bytes (.getBytes line)]
       (cond
-        (some? (tags/opener (.getBytes line) (get-in scope [:catalog :blocks])))
-        (blocks-of doc (str line "\n") place scope depth)
+        (some? (tags/opener line-bytes (get-in scope [:catalog :blocks])))
+        (blocks-of doc (.getBytes (str line "\n")) place scope depth)
 
         (not (empty? line))
         (let [sub (tree/document line)
-              paragraph (.push sub 0 (tree/kind :paragraph 0) 0 (alength (.getBytes line)))
+              paragraph (.push sub 0 (tree/kind :paragraph 0) (tree/pack-span 0 (alength line-bytes)))
               reads {:gfm true :forms true :math true
                      :widgets (:catalog scope)
                      :within (:within scope)}]
@@ -294,29 +309,27 @@
           (graft doc sub paragraph place))))))
 
 (defn- part-of
-  "The text from `from` to `to` but its last byte (the line's newline)."
-  [^String text from to]
+  "`text` (bytes) from `from` to `to` but its last byte (the line's newline)."
+  ^bytes [^bytes text ^long from ^long to]
   (let [to (max from (dec to))]
-    (if (and (<= 0 from) (<= from to) (<= to (.length text)))
-      (subs text from to)
-      "")))
+    (sub-bytes text from to)))
 
 (defn- logic
   "A block of logic: its word and head kept on its node, its two branches under
   it."
-  [doc id ^String text base scope depth]
-  (let [first-line (let [i (.indexOf text "\n")] (if (< i 0) text (subs text 0 i)))
+  [^jotdown.tree.Document doc ^long id ^bytes text ^long base scope ^long depth]
+  (let [n (alength text)
+        first-end (let [i (scan/find-until text 0 n 10)] (if (< i 0) n i))
         [[word word-end] [head head-end]]
-        (or (tags/logic-open (.getBytes first-line) 0 (.length first-line)) [[0 0] [0 0]])
-        body (inc (.length first-line))
-        n (.length text)
+        (or (tags/logic-open text 0 first-end) [[0 0] [0 0]])
+        body (inc first-end)
         ;; Where each line starts; the text's end counts as one more line's start.
         [other end]
         (loop [at body open 0 other nil end (inc n)]
           (if (>= at (inc n))
             [other end]
-            (let [row-end (let [i (.indexOf text "\n" at)] (if (< i 0) n i))
-                  [delta is-other] (tags/logic-line (.getBytes text) at row-end)
+            (let [row-end (let [i (scan/find-until text at n 10)] (if (< i 0) n i))
+                  [delta is-other] (tags/logic-line text at row-end)
                   other (if (and is-other (zero? open) (nil? other)) [at (inc row-end)] other)
                   open (+ open delta)]
               (if (neg? open)
@@ -326,80 +339,83 @@
     (.set-span doc id (+ base head) (+ base head-end))
     (let [scope {:catalog (:catalog scope) :within true}
           then (part-of text body (if other (first other) end))
-          otherwise (if other (part-of text (second other) end) "")]
+          otherwise (if other (part-of text (second other) end) (byte-array 0))]
       (doseq [branch [then otherwise]]
-        (let [node (.push doc id (tree/kind :branch 0) 0 0)]
+        (let [node (.push doc id (tree/kind :branch 0) 0)]
           (blocks-of doc branch [:under node] scope depth))))))
 
 (defn- component
   "One component: its node keeps its opening tag and its name, its children are
   what it holds."
-  [doc id ^String text base [name closed empty] scope depth]
-  (let [lt (let [i (.indexOf text "<")] (if (< i 0) 0 i))
-        assigned (when (and empty (= name "let")) (assignment-str text))
+  [^jotdown.tree.Document doc ^long id ^bytes text ^long base [name closed empty] scope ^long depth]
+  (let [n (alength text)
+        name-bytes (.getBytes ^String name)
+        lt (let [i (scan/find-until text 0 n 60)] (if (< i 0) 0 i))
+        assigned (when (and empty (= name "let")) (tags/assignment text 0))
         tag (if assigned
               (when (second assigned) [(first assigned) true])
-              (tags/opening-tag (.getBytes text) 0 (.length text)))]
+              (tags/opening-tag text 0 n))]
     (if (nil? tag)
       (do (.set-kind doc id (tree/kind :html-block 0))
           (.set-span doc id (.span-start doc id) (.span-start doc id)))
       (let [[end alone] tag]
         (.set-span doc id (+ base lt) (+ base end))
-        (.set-extra doc id (+ base lt 1) (+ base lt 1 (.length name)))
+        (.set-extra doc id (+ base lt 1) (+ base lt 1 (alength name-bytes)))
         (when-not (or alone empty)
           (let [closer (when closed
-                         (loop [i (- (.length text) 2)]
+                         (loop [i (- n 2)]
                            (cond
                              (< i 0) nil
-                             (and (= \< (.charAt text i)) (< (inc i) (.length text)) (= \/ (.charAt text (inc i)))
-                                  (.startsWith text name (+ i 2))) i
+                             (and (== 60 (aget text i)) (== 47 (aget text (inc i)))
+                                  (scan/starts-with? text (+ i 2) name-bytes)) i
                              :else (recur (dec i)))))
-                close (or closer (.length text))
-                inner (subs text (min end (max end close)) (max end close))]
+                close (or closer n)
+                inner (sub-bytes text end (max end close))]
             (nested doc inner [:under id] {:catalog (:catalog scope) :within true} depth)))))))
 
 (defn- component-or-logic
   "A component, and what stands beside it on the line where it closes: components
   side by side (`<button>7</button><button>8</button>`) are each their own."
-  [doc id scope depth]
-  (let [span-start (.span-start doc id)
-        span-end (.span-end doc id)
-        whole (.text doc span-start span-end)
-        text (if (.endsWith ^String whole "\n") (subs whole 0 (dec (.length whole))) whole)
-        base span-start
-        trimmed-start (str/triml text)
+  [^jotdown.tree.Document doc ^long id ^bytes bytes ^long base scope ^long depth]
+  (let [trimmed-start (str/triml (String. bytes))
         name (tags/opener (.getBytes trimmed-start) (get-in scope [:catalog :blocks]))]
     (when name
-      (let [scan (tags/scan-of name)
-            lines (str/split text #"\n")
+      (let [n (alength bytes)
+            ^jotdown.widgets.tags.Scan scan (tags/scan-of name)
+            ;; Line by line, in bytes: where the outermost tag closes, and where the
+            ;; line that holds it starts.
             [end at]
-            (loop [lines lines at 0]
-              (if-let [[row & more] (seq lines)]
-                (let [^bytes row-bytes (.getBytes ^String row)
-                      close (when-not (tags/in-fence scan row-bytes 0 (alength row-bytes))
-                              (tags/line scan row-bytes 0 (alength row-bytes)))]
-                  (if close
-                    [(+ at close) at]
-                    (recur more (+ at (alength row-bytes) 1))))
-                [nil at]))
-            rest (when end
-                   (let [r (subs text end)]
-                     (when-not (str/blank? r) r)))
-            whole (if (and end rest) (subs text 0 end) text)]
+            (loop [line-start 0
+                   line-end (let [i (scan/find-until bytes 0 n 10)] (if (< i 0) n i))]
+              (let [close (when-not (tags/in-fence scan bytes line-start line-end)
+                            (tags/line scan bytes line-start line-end))]
+                (if close
+                  [close line-start]
+                  (if (>= line-end n)
+                    [nil line-start]
+                    (let [next-start (inc line-end)
+                          next-end (let [i (scan/find-until bytes next-start n 10)] (if (< i 0) n i))]
+                      (recur next-start next-end))))))
+            ^String rest (when end
+                           (let [r (String. ^bytes (sub-bytes bytes end n))]
+                             (when-not (str/blank? r) r)))
+            whole (if (and end rest) (sub-bytes bytes 0 end) bytes)]
         (component doc id whole base [name (zero? (.depth scan)) (tags/holds-nothing? scan)] scope depth)
         (when rest
-          (nested doc rest [:after id] scope depth))))))
+          (nested doc (.getBytes ^String rest) [:after id] scope depth))))))
 
 (defn- block
   "The component or block of logic `id`, read."
-  [doc id scope depth]
+  [^jotdown.tree.Document doc ^long id scope ^long depth]
   (let [span-start (.span-start doc id)
         span-end (.span-end doc id)
         whole (.text doc span-start span-end)
-        text (if (.endsWith ^String whole "\n") (subs whole 0 (dec (.length whole))) whole)]
+        ^bytes whole-b (.getBytes whole)
+        n (alength whole-b)
+        text (sub-bytes whole-b 0 (if (and (pos? n) (== 10 (aget whole-b (dec n)))) (dec n) n))]
     (if (= t-logic (.tag doc id))
       (logic doc id text span-start scope depth)
-      (component-or-logic doc id scope depth))))
+      (component-or-logic doc id text span-start scope depth))))
 
 (defn parse-widgets
   "`text` read as an agent's reply (as `parse` reads it), with the components

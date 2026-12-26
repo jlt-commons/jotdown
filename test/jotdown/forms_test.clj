@@ -1,4 +1,5 @@
 (ns jotdown.forms-test
+  (:refer-clojure :exclude [read])
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [jotdown.core :as fd]

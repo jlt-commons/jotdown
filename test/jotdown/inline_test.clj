@@ -1,6 +1,7 @@
 (ns jotdown.inline-test
   "A formula in a line and in a fence: the dollars, the brackets, the prices
   that are not formulas."
+  (:refer-clojure :exclude [read])
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [jotdown.core :as fd]

@@ -18,7 +18,7 @@
   "Where a label that starts at `start` can end: the first `]` or blank from
   there, or the text's end (`end` when given)."
   ([^bytes text start] (stop text start (alength text)))
-  ([^bytes text start end]
+  ([^bytes text ^long start ^long end]
    (loop [i start]
      (if (and (< i end)
               (let [c (aget text i)]
@@ -29,7 +29,7 @@
 (defn label
   "The label of a footnote whose `[^` is right before `start`, ended at `stop`:
   at a `]`, with a character and no blank."
-  [^bytes text start stop]
+  [^bytes text ^long start ^long stop]
   (when (and (< start stop) (< stop (alength text)) (== 93 (aget text stop)))
     (String. ^bytes (Arrays/copyOfRange text start stop))))
 
@@ -45,7 +45,7 @@
 
 (defn define!
   "A definition of `label` at `node`: the first of a label is the one told."
-  [notes label node]
+  [notes label ^long node]
   (let [key (key-of label)]
     (swap! notes (fn [st]
                    (-> st
@@ -76,17 +76,17 @@
 
 (defn told
   "The footnote referred to `nth`, from 0, once one is."
-  [notes nth]
+  [notes ^long nth]
   (get (:order @notes) nth))
 
 (defn gather!
   "Every definition taken out of the flow; those referred to put at the
   document's end, each with its number."
-  [notes doc]
+  [notes ^jotdown.tree.Document doc]
   (doseq [node (:all @notes)]
     (.unlink doc node))
   (when-let [order (seq (:order @notes))]
-    (let [list (.push doc 0 (tree/kind :footnotes 0) 0 0)]
+    (let [list (.push doc 0 (tree/kind :footnotes 0) 0)]
       (doseq [[place node] (map-indexed vector order)]
         (.append doc list node)
         (.set-num doc node (inc place))))))

@@ -21,23 +21,23 @@
 
 (defn- ascii-whitespace?
   "Rust's `u8::is_ascii_whitespace`: space, tab, line feed, form feed, return."
-  [c]
+  [^long c]
   (or (== c 32) (== c 9) (== c 10) (== c 12) (== c 13)))
 
 (defn- ascii-space?
-  [c]
+  [^long c]
   (or (== c 32) (== c 9)))
 
 (defn- trim-start
   "Where the line's text starts, past its ASCII whitespace."
-  [^bytes line start end]
+  [^bytes line ^long start ^long end]
   (loop [i start]
     (if (and (< i end) (ascii-whitespace? (aget line i)))
       (recur (inc i))
       i)))
 
 (defn- trim-end
-  [^bytes line start end]
+  [^bytes line ^long start ^long end]
   (loop [i end]
     (if (and (> i start) (ascii-whitespace? (aget line (dec i))))
       (recur (dec i))
@@ -45,7 +45,7 @@
 
 (defn named?
   "Whether `text` holds `name` (bytes) at `at`, a tag's name ending after it."
-  [^bytes text at ^bytes name n]
+  [^bytes text ^long at ^bytes name ^long n]
   (and (<= (+ at (alength name)) n)
        (loop [j 0]
          (if (< j (alength name))
@@ -65,12 +65,14 @@
                ^:unsynchronized-mutable ^long braces ^:unsynchronized-mutable ^long quote
                ^:unsynchronized-mutable ^long last ^:unsynchronized-mutable ^long fence
                ^:unsynchronized-mutable ^long fence-len ^:unsynchronized-mutable ^long length
-               ^:unsynchronized-mutable ^long empty])
+               ^:unsynchronized-mutable ^long empty]
+  Object
+  (name-bytes [this] name))
 
 (defn scan-of
   "A reader of the component `name`: `empty` says it holds nothing, so it ends
   where its tag ends."
-  [name]
+  [^String name]
   (let [bytes (.getBytes name)]
     (Scan. bytes 0 0 0 0 0 0 0 (alength bytes) (if (contains? empty-names name) 1 0))))
 
@@ -83,7 +85,7 @@
   "Whether `line` is code of a fenced block the component holds, its fences
   included: a `<card>` in a code block opens no card. A tag still being written
   is no code."
-  [^Scan scan ^bytes line start end]
+  [^Scan scan ^bytes line ^long start ^long end]
   (if (not (zero? (.tag scan)))
     false
     (let [text-start (trim-start line start end)
@@ -109,8 +111,8 @@
 (defn line
   "One line of the component read, from `start` to `end`: where its outermost
   tag closed on it (after the `>`), or nil."
-  [^Scan scan ^bytes line start end]
-  (let [name (.name scan)
+  [^Scan scan ^bytes line ^long start ^long end]
+  (let [name (.name-bytes scan)
         name-length (alength name)
         is-let (and (== 3 name-length) (scan/starts-with? name 0 let-name))]
     (loop [at start]
@@ -154,11 +156,11 @@
 (defn- assignment-at
   "A tag read as an assignment, `<let name = expression />`: where it ends and,
   once its `/>` came, its name and expression."
-  [^bytes text from n]
+  [^bytes text ^long from ^long n]
   (let [blanks (fn [at] (loop [i at] (if (and (< i n) (ascii-space? (aget text i))) (recur (inc i)) i)))
         tag (blanks from)
         first (blanks (+ tag 4))
-        word (fn [c] (or (scan/is-ascii-alphanumeric c) (== c 95) (== c 36)))
+        word (fn [^long c] (or (scan/is-ascii-alphanumeric c) (== c 95) (== c 36)))
         last (loop [i first] (if (and (< i n) (word (aget text i))) (recur (inc i)) i))
         equals (blanks last)
         value (blanks (inc equals))
@@ -195,7 +197,7 @@
   "`<let name = expression />` at `from`: where the tag ends (after the `/>`, or
   the line's end while that has not come), and once the `/>` came, the name and
   the expression, as `[start end]` cuts of `text`."
-  [^bytes text from]
+  [^bytes text ^long from]
   (assignment-at text from (alength text)))
 
 (defn opener
@@ -217,7 +219,7 @@
 
 (defn closing-brace
   "Where the `{` at `start` closes, strings skipped."
-  [^bytes text start end]
+  [^bytes text ^long start ^long end]
   (loop [at start depth 0]
     (if (< at end)
       (let [c (aget text at)]
@@ -235,7 +237,7 @@
   "Where the opening tag in `text` ends (after its `>`), and whether it closes
   itself (`/>`): `[end alone]`, or nil while its `>` has not come. Quotes and
   braces are skipped: `value={a > b}` ends nothing."
-  [^bytes text start end]
+  [^bytes text ^long start ^long end]
   (let [lt (scan/find text start 60)]
     (when (>= lt 0)
       (loop [at (inc lt) last 0]
@@ -254,7 +256,7 @@
   "A line that opens a block of logic, `{#each …}` or `{#if …}` alone on it with
   its braces closing at its end: where its kind's word is, and its head, as
   `[[word-start word-end] [head-start head-end]]`."
-  [^bytes line start end]
+  [^bytes line ^long start ^long end]
   (let [lead (trim-start line start end)
         text-start lead
         text-end (trim-end line text-start end)
@@ -275,7 +277,7 @@
 (defn logic-line
   "How a line moves the depth of blocks of logic, and whether it is an
   `{:else}`: `[delta else?]`."
-  [^bytes line start end]
+  [^bytes line ^long start ^long end]
   (let [text-start (trim-start line start end)
         text-end (trim-end line text-start end)]
     (cond

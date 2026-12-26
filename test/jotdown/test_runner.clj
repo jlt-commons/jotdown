@@ -44,7 +44,10 @@
                        (filter #(or (nil? regex) (re-find regex (str %))))))
         _ (run! require found)
         summary (if (seq vars)
-                  (t/test-vars (map resolve vars))
+                  (let [rc (ref t/*initial-report-counters*)]
+                    (binding [t/*report-counters* rc]
+                      (t/test-vars (map resolve vars)))
+                    @rc)
                   (reduce (fn [acc ns]
                             (merge-with + acc (select-keys (t/run-tests ns) [:test :pass :fail :error])))
                           {:test 0 :pass 0 :fail 0 :error 0}

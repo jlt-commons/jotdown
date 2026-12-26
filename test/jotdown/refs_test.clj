@@ -29,5 +29,5 @@
                  (as-> r (do (is (some? (refs/define! r (.getBytes "[Foo  Bar]: /there\n") own 0))) r))
                  (as-> r (do (is (some? (refs/define! r (.getBytes "[\u0391\u0393\u03a9]: /greek\n") own 0))) r)))]
     (doseq [label ["foo bar" "FOO\tBAR" " foo\n bar " "\u03b1\u03b3\u03c9"]]
-      (is (some? (refs/get defs label)) (pr-str label)))
-    (is (nil? (refs/get defs "foobar")))))
+      (is (some? (refs/get-def defs label)) (pr-str label)))
+    (is (nil? (refs/get-def defs "foobar")))))

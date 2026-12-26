@@ -131,7 +131,7 @@
 
 (deftest rows-short-of-a-wide-table-are-filled-only-while-the-text-is-longer
   (let [filled (outline (fd/parse-as "| a | b | c |\n|---|---|---|\n| 1 |\n" :github))]
-    (is (= 6 (count (re-seq #"cell\(none\)" filled)) filled))
+    (is (= 6 (count (re-seq #"cell\(none\)" filled))) filled)
     (let [wide (str (join-n "|x" 500) "\n" (join-n "|-" 500) "\n" (join-n "|x\n" 500))
           doc (fd/parse-as wide :github)
           n (count-nodes (fd/root doc))]

@@ -6,7 +6,7 @@
 
 (defn- blanks
   "Past the blanks from `at` on, up to `end`."
-  [^bytes text at end]
+  [^bytes text ^long at ^long end]
   (loop [i at]
     (if (and (< i end) (scan/is-blank (aget text i)))
       (recur (inc i))
@@ -14,7 +14,7 @@
 
 (defn- name-end
   "A tag's name from `at`, up to `end`: where it ends, or nil."
-  [^bytes text at end]
+  [^bytes text ^long at ^long end]
   (when (and (< at end) (scan/is-ascii-alphabetic (aget text at)))
     (loop [i (inc at)]
       (if (and (< i end)
@@ -25,7 +25,7 @@
 
 (defn- value-end
   "An attribute's value from `at`, up to `end`: where it ends, or nil."
-  [^bytes text at end]
+  [^bytes text ^long at ^long end]
   (let [n end]
     (when (< at n)
       (let [first (aget text at)]
@@ -47,7 +47,7 @@
 (defn- attributes-end
   "The attributes from `at`, each after whitespace, up to `end`: where the last
   one ends."
-  [^bytes text at end]
+  [^bytes text ^long at ^long end]
   (loop [at at]
     (let [start (blanks text at end)
           named (and (< start end)
@@ -71,7 +71,7 @@
 (defn tag
   "The open or closing tag that starts at `text[at]` (a `<`), read up to `end`:
   where it ends, or nil."
-  [^bytes text at bound]
+  [^bytes text ^long at ^long bound]
   (let [closing (and (< (inc at) bound) (== 47 (aget text (inc at))))]
     (when-let [end (name-end text (+ at (if closing 2 1)) bound)]
       (let [end (if closing end (attributes-end text end bound))
@@ -85,7 +85,7 @@
 (defn- seek
   "Where the first `pattern` in `text`, from `from` on and before `bound`, ends,
   or nil."
-  [^bytes text from bound pattern]
+  [^bytes text ^long from ^long bound ^bytes pattern]
   (let [first (aget pattern 0)
         len (alength pattern)]
     (loop [from from]
@@ -109,7 +109,7 @@
 (defn html
   "The HTML that starts at `text[at]` (a `<`), read up to `end`: where it ends,
   or nil."
-  [^bytes text at end]
+  [^bytes text ^long at ^long end]
   (when (< (inc at) end)
     (cond
       (scan/starts-with? text (inc at) whole-comment) (+ at 5)

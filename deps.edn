@@ -6,9 +6,9 @@
  :aliases
  {:test {:extra-paths ["test" "test/resources"]
          :main-opts ["-m" "jotdown.test-runner"]}
-  :bench {:extra-paths ["bench"]
+  :bench {:extra-paths ["bench/src"]
           :main-opts ["-m" "jotdown.bench"]}}
  :tasks
  {test {:doc "run the tests" :task (jolt "-M:test")}
   bench {:doc "parse the corpus and time it" :task (jolt "-M:bench")}
-  dist {:doc "build the bench binary" :task (shell "jolt" "build" "-m" "jotdown.bench" "-o" "target/jotdown")}}}
+  dist {:doc "build the bench binary" :task (shell "sh" "-c" "cd bench && jolt build -m jotdown.bench -o ../target/jotdown")}}}

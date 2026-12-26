@@ -8,7 +8,8 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [jotdown.scan :as scan]
-            [jotdown.tree :as tree])
+            [jotdown.tree :as tree]
+            [jolt.native :refer [native defnative]])
   (:import [java.util Arrays]))
 
 (def ^:private table
@@ -22,13 +23,15 @@
 (defn- push-point
   "The code point written to `out` as a character: the replacement character
   where it is none, or a NUL."
-  [code out]
-  (.append-char out (if (or (zero? code) (> code 0x10ffff) (<= 0xd800 code 0xdfff)) 0xfffd code)))
+  [^long code ^jotdown.tree.Buffer out]
+  (if (and (pos? code) (< code 0x80))
+    (.append-byte out code)
+    (.append-char out (if (or (zero? code) (> code 0x10ffff) (<= 0xd800 code 0xdfff)) 0xfffd code))))
 
 (defn- number
   "A number's digits from `at`, in `radix`, at most `most` of them: its value and
   where it ends, past its `;`."
-  [^bytes text at radix most]
+  [^bytes text ^long at radix most]
   (let [n (alength text)]
     (loop [end at value 0]
       (if (and (< end n) (not= -1 (scan/digit-of (aget text end) radix)))
@@ -41,7 +44,7 @@
 
 (defn- common
   "The few a model writes, known without the table: the character, or nil."
-  [^bytes text from to]
+  [^bytes text ^long from ^long to]
   (let [len (- to from)]
     (case len
       2 (cond (and (== 108 (aget text from)) (== 116 (aget text (+ from 1)))) 60    ; lt
@@ -61,7 +64,7 @@
 (defn entity
   "The reference that starts at `text[at]` (an `&`), decoded onto the buffer
   `out`: where it ends, or nil when it is none."
-  [^bytes text at out]
+  [^bytes text ^long at ^jotdown.tree.Buffer out]
   (if (== 35 (scan/byte-of text (inc at)))
     (let [hex (let [c (scan/byte-of text (+ at 2))] (or (== c 120) (== c 88)))
           [code end] (if hex
@@ -76,28 +79,30 @@
                   i))]
       (when (and (> end (inc at)) (== 59 (scan/byte-of text end)))
         (if-let [known (common text (inc at) end)]
-          (do (.append-char out known)
+          (do (if (< known 0x80)
+                (.append-byte out known)
+                (.append-char out known))
               (inc end))
           (when-let [points (table (String. ^bytes (Arrays/copyOfRange text (inc at) end)))]
             (doseq [code points]
               (push-point code out))
             (inc end)))))))
 
-(defn escaped
-  "Whether `text` from `start` to `end` holds anything `unescape` would change."
-  [^bytes text start end]
-  (loop [i start]
-    (if (< i end)
-      (let [c (aget text i)]
-        (if (or (== c 92) (== c 38))
-          true
-          (recur (inc i))))
-      false)))
+(defn escaped "Whether `text` from `start` to `end` holds anything `unescape` would change."
+  [^bytes text ^long start ^long end]
+  (native ^:hold-gc [^bytes text ^long start ^long end]
+    (loop [i start]
+      (if (< i end)
+        (let [c (aget text i)]
+          (if (or (== c 92) (== c 38))
+            true
+            (recur (inc i))))
+        false))))
 
 (defn unescape
   "`text` from `start` to `end`, with its backslash escapes and its references
   decoded, onto the buffer `out`."
-  [^bytes text start end out]
+  [^bytes text ^long start ^long end ^jotdown.tree.Buffer out]
   (loop [from start at start]
     (if (< at end)
       (let [c (aget text at)]

@@ -41,7 +41,7 @@
                                    (if (and (< j n) (not= "." (str/trimr (nth lines j))))
                                      (recur (inc j) (conj out (str (untabs (nth lines j)) "\n")))
                                      [(str/join out) j]))
-                    [printed k] (loop [k j out []]
+                    [printed k] (loop [k (inc j) out []]
                                   (if (and (< k n) (not= fence (str/trimr (nth lines k))))
                                     (recur (inc k) (conj out (str (untabs (nth lines k)) "\n")))
                                     [(str/join out) k]))
@@ -81,11 +81,12 @@
   (.append out (str "component " (fd/name node)))
   (doseq [[key value] (fd/attributes node)]
     (.append out " ")
-    (case (first value)
-      :text (do (.append out (str key "=")) (quoted (second value) out))
-      :word (.append out (str key "=" (second value)))
-      :expr (.append out (str key "{" (second value) "}"))
-      :flag (.append out ^String key))))
+    (if (= value :flag)
+      (.append out ^String key)
+      (case (first value)
+        :text (do (.append out (str key "=")) (quoted (second value) out))
+        :word (.append out (str key "=" (second value)))
+        :expr (.append out (str key "={" (second value) "}"))))))
 
 (defn- head
   "The node's own line."

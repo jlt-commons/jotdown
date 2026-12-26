@@ -4,7 +4,8 @@
   the case for and against, a folded section or a list of sources. A form is
   asked for by its marker and never guessed; one with nothing it can take stays
   the quote it was written as."
-  (:require [jotdown.scan :as scan]
+  (:require [clojure.string :as str]
+            [jotdown.scan :as scan]
             [jotdown.tree :as tree])
   (:import [java.util Arrays]))
 
@@ -34,8 +35,8 @@
 (defn form
   "The form a marker's name asks for, whatever its case: `[name tag payload]`, or
   nil."
-  [name]
-  (by-name (apply str (map #(char (scan/ascii-upper (int %))) name))))
+  [^String name]
+  (by-name (str/upper-case name)))
 
 (def ^:private t-heading (tree/kind-tags :heading))
 (def ^:private t-list (tree/kind-tags :list))
@@ -47,7 +48,7 @@
 
 (defn- after
   "The block right after `from`: `[tag payload]`, or nil."
-  [doc from]
+  [^jotdown.tree.Document doc ^long from]
   (let [next (.next doc from)]
     (when (not= next tree/none)
       [(.tag doc next) (tree/payload-of (.kind doc next))])))
@@ -55,7 +56,7 @@
 (defn- takes
   "Whether what the form takes is right after `from`: a list, or the heading of
   the first tab."
-  [doc tag from]
+  [^jotdown.tree.Document doc tag ^long from]
   (let [after (after doc from)]
     (if (= tag :tabs)
       (= t-heading (first after))
@@ -63,9 +64,9 @@
 
 (defn- plain
   "The text under `node` as it reads with no formatting."
-  [doc node]
-  (let [out (StringBuilder.)]
-    (letfn [(walk [node]
+  [^jotdown.tree.Document doc ^long node]
+  (let [^StringBuilder out (StringBuilder.)]
+    (letfn [(walk [^long node]
               (loop [child (.first doc node)]
                 (when (not= child tree/none)
                   (let [tag (.tag doc child)]
@@ -87,7 +88,7 @@
   paragraph's bytes, addressed from `base`; the tabs it makes are added to the
   atom `made`. How much of the text the marker took, 0 when it names no form it
   can take."
-  [doc quote paragraph ^bytes text base made]
+  [^jotdown.tree.Document doc ^long quote ^long paragraph ^bytes text ^long base made]
   (let [n (alength text)
         ;; Most quotes open with no marker, and a marker's name is short: neither
         ;; is searched far.
@@ -105,13 +106,14 @@
                    (if (and (< i n) (not= 10 (aget text i)))
                      (recur (inc i))
                      i))
-            [start end] (scan/unpack (scan/trimmed text (inc close) line))
+            tr (scan/trimmed text (inc close) line)
+            start (scan/lo tr)
+            end (scan/hi tr)
             callout (= tag :callout)
             ;; A callout's line with formatting on it is the first line of its text, not a title.
-            body (and callout
-                      (some #(contains? #{42 95 96 91 60 126} (aget text %)) (range start end)))
+            body (and callout (scan/any-formatting? text start end))
             taken (if body start (min (inc line) n))
-            empty (every? #(scan/is-blank (aget text %)) (range taken n))
+            empty (scan/all-blank? text taken n)
             ;; The content is quoted with the marker, or follows the quote.
             quoted (and empty (not callout) (not= tag :details) (takes doc tag paragraph))
             after (and empty (not callout) (not= tag :details)
@@ -142,7 +144,7 @@
   between variants) and is dropped. The tabs are made as the marker is read,
   before the markers after it are: one of those that stands in a tab then takes
   only what is in that tab."
-  [doc node next quoted made]
+  [^jotdown.tree.Document doc ^long node ^long next quoted made]
   (let [first-kind [(.tag doc next) (tree/payload-of (.kind doc next))]
         ends (fn [kind]
                (if (and (= t-heading (first kind)) (= t-heading (first first-kind)))
@@ -161,7 +163,7 @@
             (when parts
               (recur next tab))
             (let [tab (if (= kind first-kind)
-                        (let [tab (.push doc node (tree/kind :tab 0) 0 0)]
+                        (let [tab (.push doc node (tree/kind :tab 0) 0)]
                           (swap! made conj tab)
                           tab)
                         tab)]
@@ -170,13 +172,14 @@
 
 (defn labels
   "The heading each tab opens with made its label."
-  [doc made]
+  [^jotdown.tree.Document doc made]
   (let [^bytes source (.source-bytes doc)]
     (doseq [tab @made]
       (let [heading (.first doc tab)
-            text (plain doc heading)
+            ^String text (plain doc heading)
+            ^bytes bytes (.getBytes text)
             start (+ (alength source) (.own-length doc))]
         (.room doc)
-        (.write-string doc text)
-        (.set-extra doc tab start (+ start (alength (.getBytes ^String text))))
+        (.write-bytes doc bytes 0 (alength bytes))
+        (.set-extra doc tab start (+ start (alength bytes)))
         (.unlink doc heading)))))

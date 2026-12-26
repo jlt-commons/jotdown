@@ -31,7 +31,7 @@
   [^String label]
   (when (and (<= (.length label) short)
              (every? #(<= (int %) 127) label))
-    (let [out (StringBuilder.)]
+    (let [^StringBuilder out (StringBuilder.)]
       (loop [i 0 gap false]
         (if (< i (.length label))
           (if (ascii-space label i)
@@ -67,7 +67,7 @@
 
 (defn- line-end
   "Past the spaces that end a line at `at`, when nothing else is left on it."
-  [^bytes text at]
+  [^bytes text ^long at]
   (let [n (alength text)
         at (loop [at at]
               (if (and (< at n) (scan/is-space (aget text at)))
@@ -82,27 +82,32 @@
   "The definition `text` starts with, kept (the first of a label wins), its
   destination and title written to the buffer `own`, which is addressed from
   `edge`: how much of the text it took, or nil."
-  [definitions ^bytes text own edge]
+  [definitions ^bytes text ^jotdown.tree.Buffer own ^long edge]
   (when-let [label (link/label-end text 0)]
     (when (== 58 (scan/byte-of text label))
-      (when-let [[dest-start dest-end dest-after :as dest] (link/destination text (link/spnl text (inc label)))]
-        (let [spaced (link/spnl text dest-after)
-              title (when (> spaced dest-after) (link/title text spaced))
-              ;; The title must end its line too; else it is no title.
-              after-title (when title (line-end text (nth title 2)))
-              [title end] (if after-title
-                            [title after-title]
-                            [nil (line-end text dest-after)])]
-          (when end
-            (let [key (normalize (String. ^bytes (java.util.Arrays/copyOfRange text 1 (dec label))))]
-              (when-not (empty? key)
-                (when-not (contains? @definitions key)
-                  (let [write (fn [start stop]
-                                (let [from (+ edge (.length own))]
-                                  (entity/unescape text start stop own)
-                                  [from (+ edge (.length own))]))]
-                    (swap! definitions assoc key
-                           {:dest (write dest-start dest-end)
-                            :title (when title (let [[title-start title-end] title]
-                                              (write title-start title-end)))})))
-                end))))))))
+      (let [n (alength text)
+            at0 (link/spnl text (inc label) n)
+            d (link/destination text at0 n)]
+        (when (>= d 0)
+          (let [angle (unsigned-bit-shift-right d 32)
+                dest-start (+ at0 angle)
+                dest-end (- (bit-and 0xffffffff d) 1)
+                dest-after (+ dest-end angle)
+                spaced (link/spnl text dest-after n)
+                t (if (> spaced dest-after) (or (link/title text spaced n) -1) -1)
+                after-title (when (>= t 0) (line-end text (inc t)))
+                title (when after-title [spaced t])
+                end (or after-title (line-end text dest-after))]
+            (when end
+              (let [key (normalize (String. ^bytes (java.util.Arrays/copyOfRange text 1 (dec label))))]
+                (when-not (empty? key)
+                  (when-not (contains? @definitions key)
+                    (let [write (fn [start stop]
+                                  (let [from (+ edge (.length own))]
+                                    (entity/unescape text start stop own)
+                                    [from (+ edge (.length own))]))]
+                      (swap! definitions assoc key
+                             {:dest (write dest-start dest-end)
+                              :title (when title
+                                       (write (inc (first title)) (second title)))})))
+                  end)))))))))

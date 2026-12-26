@@ -10,7 +10,7 @@
   "Where the backslash of the `\\)` or `\\]` (`close`) that ends a formula written
   from `from` is; nil when another formula opens before it, so many `\\(` in a
   row cost one reading."
-  [^bytes text from close]
+  [^bytes text ^long from ^long close]
   (let [open (if (== close 41) 40 91)]
     (loop [at from]
       (let [found (scan/find text at 92)]
@@ -102,7 +102,7 @@
   does, past as much of a prefix as the source from `prefix-start` to
   `prefix-end`, inside the same quotes and items; none is blank or may open a
   quote, a fence or HTML."
-  [^bytes text prefix-start prefix-end at]
+  [^bytes text ^long prefix-start ^long prefix-end ^long at]
   (let [n (alength text)]
     (when-let [end (bracket-end text (+ at 2) 93)]
       (let [after (loop [i (+ end 2)]
@@ -118,16 +118,16 @@
                 [first & rest] (str/split (String. ^bytes (Arrays/copyOfRange text (+ at 2) (+ end 2))) #"\n")
                 body (StringBuilder. first)
                 whole (loop [lines rest]
-                        (if-let [[line & more] (seq lines)]
-                          (if (.startsWith ^String line holder)
-                            (let [own (subs line (count holder))
-                                  start (trim-start own)
+                        (if-let [[^String line & more] (seq lines)]
+                          (if (.startsWith line ^String holder)
+                            (let [^String own (subs line (count holder))
+                                  ^String start (trim-start own)
                                   tag (fn [c] (or (scan/is-ascii-alphabetic (int c))
                                                   (contains? #{\! \? \/} c)))
-                                  html (and (.startsWith ^String start "<")
+                                  html (and (.startsWith start "<")
                                             (< 1 (.length start))
                                             (tag (.charAt start 1)))
-                                  opens (some #(.startsWith ^String start %) fence-marks)]
+                                  opens (some (fn [^String f] (.startsWith start f)) fence-marks)]
                               (if (or html opens (empty? start))
                                 ::none
                                 (do (.append body \newline)
@@ -135,7 +135,9 @@
                                     (recur more))))
                             ::none)
                           (.toString body)))]
-            (when (and (string? whole) (>= (.length whole) 2))
-              (let [tex (trim (subs whole 0 (- (.length whole) 2)))]
-                (when (looks tex true (blank? first))
-                  [tex (+ end 2)])))))))))
+            (when (string? whole)
+              (let [^String whole whole]
+                (when (and (>= (.length whole) 2))
+                  (let [tex (trim (subs whole 0 (- (.length whole) 2)))]
+                    (when (looks tex true (blank? first))
+                      [tex (+ end 2)])))))))))))

@@ -70,7 +70,7 @@
 (defn- literal?
   "Whether the `$` at `at` is a dollar sign by what follows it: an amount (`$5`,
   `$1.5M`, `$50/month`) or a variable (`$HOME/bin`, `$PATH,`, `$PATH before`)."
-  [^bytes text at]
+  [^bytes text ^long at]
   (let [n (alength text)
         from (min n (inc at))]
     (or (amount? text from n)
@@ -79,7 +79,7 @@
 (defn opens?
   "Whether the single `$` at `at` can open a formula: something not blank follows
   it."
-  [^bytes text at]
+  [^bytes text ^long at]
   (let [n (alength text)]
     (and (< (inc at) n)
          (not (scan/is-blank (aget text (inc at))))
@@ -88,7 +88,7 @@
 (defn closes?
   "Whether the single `$` at `at` can close one: something not blank before it, no
   digit after it, no backslash that escapes it."
-  [^bytes text at]
+  [^bytes text ^long at]
   (let [n (alength text)]
     (if (or (zero? at)
             (scan/is-blank (aget text (dec at)))
@@ -104,7 +104,7 @@
   "Whether the single `$` at `at` looks like a price yet may open a formula: a
   number follows it. It does when the formula closes and holds a sign only math
   writes (`math-sign`)."
-  [^bytes text at]
+  [^bytes text ^long at]
   (amount? text (inc at) (alength text)))
 
 (defn math-sign?

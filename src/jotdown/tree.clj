@@ -16,6 +16,7 @@
   A text has about a block for 48 of its bytes, and a block's text an inline for
   8 of its bytes when it is full of marks; a text shorter than 4096 bytes is
   given the room for all its nodes at once."
+  (:require [jolt.native :refer [native defnative]])
   (:import [java.util Arrays]))
 
 (def none
@@ -57,7 +58,7 @@
 (defn kind
   "A kind as the arena keeps it: its tag, its payload above the first eight bits."
   ^long [tag payload]
-  (bit-or (kind-tags tag) (bit-shift-left payload 8)))
+  (+ (kind-tags tag) (* payload 256)))
 
 (defn tag-of
   "The tag of a kind as the arena keeps it."
@@ -140,6 +141,13 @@
     (let [from (.getBytes text)]
       (.append-bytes this from 0 (alength from))))
 
+  (append-from-within [this ^long start ^long end]
+    (let [n (- end start)]
+      (.room-for this n)
+      (System/arraycopy bytes start bytes len n)
+      (set! len (+ len n))
+      this))
+
   (append-char [this ^long c]
     "The code point `c` in UTF-8."
     (.room-for this 4)
@@ -177,6 +185,30 @@
       (String. ^bytes (Arrays/copyOfRange bytes start end))
       "")))
 
+(defn inline-bytes
+  "The bytes of every block under the root with inlines: a paragraph's, a heading's
+  or a row's span."
+  ^long [^longs nodes ^long count ^long t-paragraph ^long t-heading ^long t-row]
+  (native ^:hold-gc [^longs nodes ^long count ^long t-paragraph ^long t-heading ^long t-row]
+    (loop [id 0 total 0]
+      (if (< id count)
+        (let [at (* id 11)
+              tag (bit-and (aget nodes at) 0xff)
+              parent (aget nodes (+ at 6))]
+          (if (and (not= parent -1)
+                   (or (== tag t-paragraph) (== tag t-heading) (== tag t-row)))
+            (let [s (aget nodes (+ at 1))
+                  e (aget nodes (+ at 2))]
+              (recur (inc id) (+ total (max 0 (- e s)))))
+            (recur (inc id) total)))
+        total))))
+
+(defn pack-span
+  "Two document addresses, `start` and `end`, packed into one long for a method
+  that takes no more than four arguments: the fast arity of a method call."
+  ^long [^long start ^long end]
+  (+ start (* end 4294967296)))
+
 (defn buffer
   "An empty buffer with room for `capacity` bytes."
   [capacity]
@@ -184,35 +216,385 @@
 
 ;; ---- The document ---------------------------------------------------------
 
-(deftype Document [^:unsynchronized-mutable ^longs kinds
-                   ^:unsynchronized-mutable ^longs span-s
-                   ^:unsynchronized-mutable ^longs span-e
-                   ^:unsynchronized-mutable ^longs extra-s
-                   ^:unsynchronized-mutable ^longs extra-e
-                   ^:unsynchronized-mutable ^longs nums
-                   ^:unsynchronized-mutable ^longs parents
-                   ^:unsynchronized-mutable ^longs prevs
-                   ^:unsynchronized-mutable ^longs nexts
-                   ^:unsynchronized-mutable ^longs firsts
-                   ^:unsynchronized-mutable ^longs lasts
+(def ^:private stride
+  "Slots a node takes in the arena's one array."
+  11)
+
+(def ^:private f-kind 0)
+(def ^:private f-span-s 1)
+(def ^:private f-span-e 2)
+(def ^:private f-extra-s 3)
+(def ^:private f-extra-e 4)
+(def ^:private f-num 5)
+(def ^:private f-parent 6)
+(def ^:private f-prev 7)
+(def ^:private f-next 8)
+(def ^:private f-first 9)
+(def ^:private f-last 10)
+
+(defn arena-make "A node of `kept` kind at `start` to `end`, with no place in the tree yet: the
+  new count. A region, called from the Document's methods with its array and
+  count passed in: a region captures fields only at a price."
+  ^long [^longs nodes ^long count ^long kept ^long start ^long end]
+  (native ^:hold-gc [^longs nodes ^long count ^long kept ^long start ^long end]
+    (let [at (* count 11)]
+      (aset nodes at kept)
+      (aset nodes (+ at 1) start)
+      (aset nodes (+ at 2) end)
+      (aset nodes (+ at 3) 0)
+      (aset nodes (+ at 4) 0)
+      (aset nodes (+ at 5) 0)
+      (aset nodes (+ at 6) -1)
+      (aset nodes (+ at 7) -1)
+      (aset nodes (+ at 8) -1)
+      (aset nodes (+ at 9) -1)
+      (aset nodes (+ at 10) -1))
+    (inc count)))
+
+(defn arena-push "A new last child of `parent` of `kept` kind at `start` to `end`: the node's id,
+  and the new count as `[id count]`... the id, the count one more."
+  ^long [^longs nodes ^long count ^long parent ^long kept ^long start ^long end]
+  (native ^:hold-gc [^longs nodes ^long count ^long parent ^long kept ^long start ^long end]
+    (let [at (* count 11)
+          p-at (* parent 11)
+          last (aget nodes (+ p-at 10))]
+      (aset nodes at kept)
+      (aset nodes (+ at 1) start)
+      (aset nodes (+ at 2) end)
+      (aset nodes (+ at 3) 0)
+      (aset nodes (+ at 4) 0)
+      (aset nodes (+ at 5) 0)
+      (aset nodes (+ at 6) parent)
+      (aset nodes (+ at 7) last)
+      (aset nodes (+ at 8) -1)
+      (aset nodes (+ at 9) -1)
+      (aset nodes (+ at 10) -1)
+      (if (== last -1)
+        (aset nodes (+ p-at 9) count)
+        (aset nodes (+ (* last 11) 8) count))
+      (aset nodes (+ p-at 10) count))
+    (inc count)))
+
+(defn merge-texts!
+  "Text nodes that follow each other in the tree and in the text, made one, in
+  the subtree under `parent`. `text-tag` is the tag of a text node."
+  [^Document doc ^long parent ^long text-tag]
+  (let [^longs nodes (.nodes-array doc)]
+    (native ^:hold-gc [^longs nodes ^long parent ^long text-tag]
+      (loop [above parent node (aget nodes (+ (* parent 11) 9))]
+        (if (== node -1)
+          (when (not= above parent)
+            (let [a-at (* above 11)]
+              (recur (aget nodes (+ a-at 6)) (aget nodes (+ a-at 8)))))
+          (let [n-at (* node 11)
+                next (aget nodes (+ n-at 8))]
+            (if (and (== text-tag (bit-and (aget nodes n-at) 0xff))
+                     (not= next -1)
+                     (let [x-at (* next 11)]
+                       (and (== text-tag (bit-and (aget nodes x-at) 0xff))
+                            (== (aget nodes (+ x-at 1)) (aget nodes (+ n-at 2))))))
+              (let [x-at (* next 11)]
+                (aset nodes (+ n-at 2) (aget nodes (+ x-at 2)))
+                (let [p (aget nodes (+ x-at 6))
+                      prev (aget nodes (+ x-at 7))
+                      nx (aget nodes (+ x-at 8))]
+                  (when (and (== prev -1) (not= p -1))
+                    (aset nodes (+ (* p 11) 9) nx))
+                  (when (not= prev -1)
+                    (aset nodes (+ (* prev 11) 8) nx))
+                  (when (and (== nx -1) (not= p -1))
+                    (aset nodes (+ (* p 11) 10) prev))
+                  (when (not= nx -1)
+                    (aset nodes (+ (* nx 11) 7) prev))
+                  (aset nodes (+ x-at 6) -1)
+                  (aset nodes (+ x-at 7) -1)
+                  (aset nodes (+ x-at 8) -1))
+                (recur above (aget nodes (+ n-at 8))))
+              (if (== -1 (aget nodes (+ n-at 9)))
+                (recur above next)
+                (recur node (aget nodes (+ n-at 9)))))))))))
+
+(defn process-emphasis!
+  "The emphasis matcher: the delimiters in `delims` (eight slots each) above
+  `bottom` matched into emphasis nodes in `nodes`, from `node-count`; `lowest`
+  is scratch for fourteen slots. The new node count in the low 32 bits and the
+  new delimiter count in the high 32 bits, as one long."
+  ^long [^longs nodes ^long node-count ^longs delims ^long delim-count ^long bottom
+         ^longs lowest ^long k-strike ^long k-strong ^long k-emphasis]
+  (native ^:hold-gc [^longs nodes ^long node-count ^longs delims ^long delim-count
+                     ^long bottom ^longs lowest ^long k-strike ^long k-strong ^long k-emphasis]
+    (dotimes [i 14] (aset lowest i bottom))
+    (let [keep (if (== bottom -1) 0 (inc bottom))
+          closer0 (if (== bottom -1) 0 (inc bottom))
+          final-count
+          (loop [closer closer0
+                 count node-count]
+            (if (or (== closer -1) (>= closer delim-count))
+              count
+              (let [cbase (* closer 8)
+                    closes (aget delims (+ cbase 5))]
+                (if (zero? closes)
+                  (recur (aget delims (+ cbase 7)) count)
+                  (let [opens (aget delims (+ cbase 4))
+                        nxt (aget delims (+ cbase 7))
+                        prev (aget delims (+ cbase 6))
+                        c-mark (aget delims (+ cbase 1))
+                        c-first (aget delims (+ cbase 3))
+                        key (if (== c-mark 126)
+                              (+ 11 c-first)
+                              (+ (if (== c-mark 95) 0 6) (* opens 3) (rem c-first 3)))
+                        lowest-at (aget lowest key)
+                        found (loop [at prev]
+                                (if (or (== at -1) (== at bottom) (== at lowest-at))
+                                  -1
+                                  (let [base (* at 8)
+                                        open-mark (aget delims (+ base 1))
+                                        open-opens (aget delims (+ base 4))
+                                        odd (and (or (== 1 opens) (== 1 (aget delims (+ base 5))))
+                                                 (not= 0 (rem c-first 3))
+                                                 (== 0 (rem (+ (aget delims (+ base 3)) c-first) 3)))
+                                        strike (or (not= open-mark 126)
+                                                   (== (aget delims (+ base 2))
+                                                       (aget delims (+ cbase 2))))]
+                                    (if (and (== open-mark c-mark) (== 1 open-opens)
+                                             (not odd) strike)
+                                      at
+                                      (recur (aget delims (+ base 6)))))))]
+                    (if (>= found 0)
+                      (let [obase (* found 8)
+                            used (if (== c-mark 126)
+                                   (aget delims (+ cbase 2))
+                                   (if (and (>= (aget delims (+ obase 2)) 2)
+                                            (>= (aget delims (+ cbase 2)) 2))
+                                     2 1))
+                            open-left (- (aget delims (+ obase 2)) used)
+                            close-left (- (aget delims (+ cbase 2)) used)]
+                        (aset delims (+ obase 2) open-left)
+                        (aset delims (+ cbase 2) close-left)
+                        (aset delims (+ obase 7) closer)
+                        (aset delims (+ cbase 6) found)
+                        (let [open (aget delims obase)
+                              close (aget delims cbase)
+                              after (aget delims (+ cbase 7))
+                              kept (if (== c-mark 126)
+                                     k-strike
+                                     (if (== used 2) k-strong k-emphasis))
+                              o-at (* open 11)
+                              cl-at (* close 11)
+                              n-at (* count 11)]
+                          (aset nodes (+ o-at 2) (- (aget nodes (+ o-at 2)) used))
+                          (aset nodes (+ cl-at 1) (+ (aget nodes (+ cl-at 1)) used))
+                          (aset nodes n-at kept)
+                          (aset nodes (+ n-at 1) 0)
+                          (aset nodes (+ n-at 2) 0)
+                          (aset nodes (+ n-at 3) 0)
+                          (aset nodes (+ n-at 4) 0)
+                          (aset nodes (+ n-at 5) 0)
+                          (aset nodes (+ n-at 6) -1)
+                          (aset nodes (+ n-at 7) -1)
+                          (aset nodes (+ n-at 8) -1)
+                          (aset nodes (+ n-at 9) -1)
+                          (aset nodes (+ n-at 10) -1)
+                          (loop [child (aget nodes (+ o-at 8))]
+                            (when (and (not= child -1) (not= child close))
+                              (let [ch-at (* child 11)
+                                    next-child (aget nodes (+ ch-at 8))
+                                    parent (aget nodes (+ ch-at 6))
+                                    prev-ch (aget nodes (+ ch-at 7))
+                                    nx (aget nodes (+ ch-at 8))]
+                                (when (and (== prev-ch -1) (not= parent -1))
+                                  (aset nodes (+ (* parent 11) 9) nx))
+                                (when (not= prev-ch -1)
+                                  (aset nodes (+ (* prev-ch 11) 8) nx))
+                                (when (and (== nx -1) (not= parent -1))
+                                  (aset nodes (+ (* parent 11) 10) prev-ch))
+                                (when (not= nx -1)
+                                  (aset nodes (+ (* nx 11) 7) prev-ch))
+                                (let [last (aget nodes (+ n-at 10))]
+                                  (aset nodes (+ ch-at 6) count)
+                                  (aset nodes (+ ch-at 7) last)
+                                  (aset nodes (+ ch-at 8) -1)
+                                  (if (== last -1)
+                                    (aset nodes (+ n-at 9) child)
+                                    (aset nodes (+ (* last 11) 8) child))
+                                  (aset nodes (+ n-at 10) child))
+                                (recur next-child))))
+                          (let [parent (aget nodes (+ o-at 6))
+                                nx (aget nodes (+ o-at 8))]
+                            (aset nodes (+ n-at 6) parent)
+                            (aset nodes (+ n-at 7) open)
+                            (aset nodes (+ n-at 8) nx)
+                            (aset nodes (+ o-at 8) count)
+                            (if (== nx -1)
+                              (if (not= parent -1)
+                                (aset nodes (+ (* parent 11) 10) count)
+                                0)
+                              (aset nodes (+ (* nx 11) 7) count)))
+                          (when (== open-left 0)
+                            (let [parent (aget nodes (+ o-at 6))
+                                  prev-x (aget nodes (+ o-at 7))
+                                  nx (aget nodes (+ o-at 8))]
+                              (when (and (== prev-x -1) (not= parent -1))
+                                (aset nodes (+ (* parent 11) 9) nx))
+                              (when (not= prev-x -1)
+                                (aset nodes (+ (* prev-x 11) 8) nx))
+                              (when (and (== nx -1) (not= parent -1))
+                                (aset nodes (+ (* parent 11) 10) prev-x))
+                              (when (not= nx -1)
+                                (aset nodes (+ (* nx 11) 7) prev-x))
+                              (aset nodes (+ o-at 6) -1)
+                              (aset nodes (+ o-at 7) -1)
+                              (aset nodes (+ o-at 8) -1)))
+                          (when (== close-left 0)
+                            (let [parent (aget nodes (+ cl-at 6))
+                                  prev-x (aget nodes (+ cl-at 7))
+                                  nx (aget nodes (+ cl-at 8))]
+                              (when (and (== prev-x -1) (not= parent -1))
+                                (aset nodes (+ (* parent 11) 9) nx))
+                              (when (not= prev-x -1)
+                                (aset nodes (+ (* prev-x 11) 8) nx))
+                              (when (and (== nx -1) (not= parent -1))
+                                (aset nodes (+ (* parent 11) 10) prev-x))
+                              (when (not= nx -1)
+                                (aset nodes (+ (* nx 11) 7) prev-x))
+                              (aset nodes (+ cl-at 6) -1)
+                              (aset nodes (+ cl-at 7) -1)
+                              (aset nodes (+ cl-at 8) -1)))
+                          (when (== open-left 0)
+                            (let [p (aget delims (+ obase 6))
+                                  nx (aget delims (+ obase 7))]
+                              (when (not= p -1)
+                                (aset delims (+ (* p 8) 7) nx))
+                              (when (not= nx -1)
+                                (aset delims (+ (* nx 8) 6) p))))
+                          (if (== close-left 0)
+                            (do
+                              (let [p (aget delims (+ cbase 6))
+                                    nx (aget delims (+ cbase 7))]
+                                (when (not= p -1)
+                                  (aset delims (+ (* p 8) 7) nx))
+                                (when (not= nx -1)
+                                  (aset delims (+ (* nx 8) 6) p)))
+                              (recur after (inc count)))
+                            (recur closer (inc count)))))
+                      (do
+                        (aset lowest key prev)
+                        (when (== opens 0)
+                          (let [p (aget delims (+ cbase 6))
+                                nx (aget delims (+ cbase 7))]
+                            (when (not= p -1)
+                              (aset delims (+ (* p 8) 7) nx))
+                            (when (not= nx -1)
+                              (aset delims (+ (* nx 8) 6) p))))
+                        (recur nxt count))))))))]
+      (let [new-delims (if (> delim-count keep) keep delim-count)]
+        (when (and (> delim-count keep) (pos? keep))
+          (aset delims (+ (* (dec keep) 8) 7) -1))
+        (bit-or final-count (bit-shift-left new-delims 32))))))
+
+(defn- arena-append
+  "`child` as the last child of `parent`."
+  [^longs nodes ^long parent ^long child]
+  (native ^:hold-gc [^longs nodes ^long parent ^long child]
+    (let [p-at (* parent 11)
+          last (aget nodes (+ p-at 10))
+          c-at (* child 11)]
+      (aset nodes (+ c-at 6) parent)
+      (aset nodes (+ c-at 7) last)
+      (aset nodes (+ c-at 8) -1)
+      (if (== last -1)
+        (aset nodes (+ p-at 9) child)
+        (aset nodes (+ (* last 11) 8) child))
+      (aset nodes (+ p-at 10) child)
+      nil)))
+
+(defn- arena-unlink
+  [^longs nodes ^long node]
+  (native ^:hold-gc [^longs nodes ^long node]
+    (let [at (* node 11)
+          parent (aget nodes (+ at 6))
+          prev (aget nodes (+ at 7))
+          next (aget nodes (+ at 8))]
+      (when (and (== prev -1) (not= parent -1))
+        (aset nodes (+ (* parent 11) 9) next))
+      (when (not= prev -1)
+        (aset nodes (+ (* prev 11) 8) next))
+      (when (and (== next -1) (not= parent -1))
+        (aset nodes (+ (* parent 11) 10) prev))
+      (when (not= next -1)
+        (aset nodes (+ (* next 11) 7) prev))
+      (aset nodes (+ at 6) -1)
+      (aset nodes (+ at 7) -1)
+      (aset nodes (+ at 8) -1)
+      nil)))
+
+(defn- arena-insert-after
+  [^longs nodes ^long sibling ^long node]
+  (native ^:hold-gc [^longs nodes ^long sibling ^long node]
+    (let [s-at (* sibling 11)
+          n-at (* node 11)
+          parent (aget nodes (+ s-at 6))
+          next (aget nodes (+ s-at 8))]
+      (aset nodes (+ n-at 6) parent)
+      (aset nodes (+ n-at 7) sibling)
+      (aset nodes (+ n-at 8) next)
+      (aset nodes (+ s-at 8) node)
+      (when (and (== next -1) (not= parent -1))
+        (aset nodes (+ (* parent 11) 10) node))
+      (when (not= next -1)
+        (aset nodes (+ (* next 11) 7) node))
+      nil)))
+
+(defn- arena-adopt
+  "Every sibling after `from`, up to `until` (left where it is; -1 for all of
+  them), moved under `into` in their order."
+  [^longs nodes ^long into ^long from ^long until]
+  (native ^:hold-gc [^longs nodes ^long into ^long from ^long until]
+    (loop [child (aget nodes (+ (* from 11) 8))]
+      (when (and (not= child -1) (not= child until))
+        (let [ch-at (* child 11)
+              next (aget nodes (+ ch-at 8))
+              parent (aget nodes (+ ch-at 6))
+              prev (aget nodes (+ ch-at 7))
+              nx (aget nodes (+ ch-at 8))]
+          (when (and (== prev -1) (not= parent -1))
+            (aset nodes (+ (* parent 11) 9) nx))
+          (when (not= prev -1)
+            (aset nodes (+ (* prev 11) 8) nx))
+          (when (and (== nx -1) (not= parent -1))
+            (aset nodes (+ (* parent 11) 10) prev))
+          (when (not= nx -1)
+            (aset nodes (+ (* nx 11) 7) prev))
+          (aset nodes (+ ch-at 6) -1)
+          (aset nodes (+ ch-at 7) -1)
+          (aset nodes (+ ch-at 8) -1)
+          (let [i-at (* into 11)
+                last (aget nodes (+ i-at 10))]
+            (aset nodes (+ ch-at 6) into)
+            (aset nodes (+ ch-at 7) last)
+            (aset nodes (+ ch-at 8) -1)
+            (if (== last -1)
+              (aset nodes (+ i-at 9) child)
+              (aset nodes (+ (* last 11) 8) child))
+            (aset nodes (+ i-at 10) child))
+          (recur next))))
+    nil))
+
+(deftype Document [^:unsynchronized-mutable ^longs nodes
                    ^:unsynchronized-mutable ^long count
                    ^String src
                    ^bytes bytes
-                   ^:unsynchronized-mutable own
+                   ^:unsynchronized-mutable ^Buffer own
                    ^:unsynchronized-mutable titles
                    ^:unsynchronized-mutable aligns]
-  ;; A document read: its nodes and the text they are cut from. `kinds` holds
-  ;; each node's kind; `span` its own text; `extra` a second text (a fence's
-  ;; info, a link's destination, a form's title); `num` a number (a list's first,
-  ;; a link's title as one more than its place in `titles`, a table's first
-  ;; alignment); then its relatives. Every offset is a byte of the source, or of
-  ;; the own text addressed right after it.
   Object
   (toString [this] (str "#jotdown/document<" count " nodes>"))
 
   (node-count [this] count)
 
-  (capacity [this] (alength kinds))
+  (set-count [this ^long n] (set! count n) nil)
+
+  (capacity [this] (quot (alength ^longs nodes) stride))
 
   (source [this] src)
 
@@ -220,7 +602,7 @@
 
   (source-length [this] (alength bytes))
 
-  (kinds-array [this] kinds)
+  (nodes-array [this] nodes)
 
   (own-buffer [this] own)
 
@@ -229,170 +611,128 @@
   (aligns-vector [this] aligns)
 
   (grow-to [this ^long cap]
-    (set! kinds (Arrays/copyOf kinds cap))
-    (set! span-s (Arrays/copyOf span-s cap))
-    (set! span-e (Arrays/copyOf span-e cap))
-    (set! extra-s (Arrays/copyOf extra-s cap))
-    (set! extra-e (Arrays/copyOf extra-e cap))
-    (set! nums (Arrays/copyOf nums cap))
-    (set! parents (Arrays/copyOf parents cap))
-    (set! prevs (Arrays/copyOf prevs cap))
-    (set! nexts (Arrays/copyOf nexts cap))
-    (set! firsts (Arrays/copyOf firsts cap))
-    (set! lasts (Arrays/copyOf lasts cap))
+    (set! nodes (Arrays/copyOf ^longs nodes (* cap stride)))
     this)
 
   (reserve-exact [this ^long free]
-    (when (> (+ count free) (alength kinds))
-      (.grow-to this (+ count free)))
+    (let [^longs ns nodes ^long c count]
+      (when (> (+ c free) (quot (alength ns) stride))
+        (.grow-to this (+ c free))))
     this)
-
-  (grow [this ^long free]
-    (let [cap (max (+ count free) (* 2 (alength kinds)) 32)]
-      (set! kinds (Arrays/copyOf kinds cap))
-      (set! span-s (Arrays/copyOf span-s cap))
-      (set! span-e (Arrays/copyOf span-e cap))
-      (set! extra-s (Arrays/copyOf extra-s cap))
-      (set! extra-e (Arrays/copyOf extra-e cap))
-      (set! nums (Arrays/copyOf nums cap))
-      (set! parents (Arrays/copyOf parents cap))
-      (set! prevs (Arrays/copyOf prevs cap))
-      (set! nexts (Arrays/copyOf nexts cap))
-      (set! firsts (Arrays/copyOf firsts cap))
-      (set! lasts (Arrays/copyOf lasts cap))
-      this))
 
   (reserve [this ^long free]
-    (when (> (+ count free) (alength kinds))
-      (.grow this free))
+    (let [^longs ns nodes ^long c count]
+      (when (> (+ c free) (quot (alength ns) stride))
+        (.grow-to this (max (+ c free) (* 2 (quot (alength ns) stride)) 32))))
     this)
-
-  (kind [this ^long id] (aget kinds id))
-
-  (tag [this ^long id] (bit-and 0xff (aget kinds id)))
-
-  (num [this ^long id] (aget nums id))
-
-  (parent [this ^long id] (aget parents id))
-
-  (prev [this ^long id] (aget prevs id))
-
-  (next [this ^long id] (aget nexts id))
-
-  (first [this ^long id] (aget firsts id))
-
-  (last [this ^long id] (aget lasts id))
-
-  (span-start [this ^long id] (aget span-s id))
-
-  (span-end [this ^long id] (aget span-e id))
-
-  (extra-start [this ^long id] (aget extra-s id))
-
-  (extra-end [this ^long id] (aget extra-e id))
-
-  (set-kind [this ^long id ^long kept] (aset kinds id kept) this)
-
-  (set-tag [this ^long id ^long tag] (aset kinds id (bit-or tag (bit-and 0xffffff00 (aget kinds id)))) this)
-
-  (set-num [this ^long id ^long n] (aset nums id n) this)
-
-  (set-span [this ^long id ^long start ^long end]
-    (aset span-s id start)
-    (aset span-e id end)
-    this)
-
-  (set-span-start [this ^long id ^long start] (aset span-s id start) this)
-
-  (set-span-end [this ^long id ^long end] (aset span-e id end) this)
-
-  (set-extra [this ^long id ^long start ^long end]
-    (aset extra-s id start)
-    (aset extra-e id end)
-    this)
-
-  (set-parent [this ^long id ^long v] (aset parents id v) this)
-
-  (set-prev [this ^long id ^long v] (aset prevs id v) this)
-
-  (set-next [this ^long id ^long v] (aset nexts id v) this)
-
-  (set-first [this ^long id ^long v] (aset firsts id v) this)
-
-  (set-last [this ^long id ^long v] (aset lasts id v) this)
 
   (make [this ^long kept ^long start ^long end]
-    (when (== count (alength kinds))
-      (.grow this 1))
-    (let [id count]
-      (aset kinds id kept)
-      (aset span-s id start)
-      (aset span-e id end)
-      (aset extra-s id 0)
-      (aset extra-e id 0)
-      (aset nums id 0)
-      (aset parents id none)
-      (aset prevs id none)
-      (aset nexts id none)
-      (aset firsts id none)
-      (aset lasts id none)
-      (set! count (inc id))
-      id))
+    (let [^longs ns0 nodes
+          ^long c count
+          ^longs ns (if (> (* (inc c) 11) (alength ns0))
+                      (let [cap (quot (alength ns0) 11)
+                            grown (Arrays/copyOf ns0 (* 11 (max (inc c) (* 2 cap) 32)))]
+                        (set! nodes grown)
+                        grown)
+                      ns0)
+          new-count (arena-make ns c kept start end)]
+      (set! count new-count)
+      (dec new-count)))
 
   (append [this ^long parent ^long child]
-    (let [last (aget lasts parent)]
-      (aset parents child parent)
-      (aset prevs child last)
-      (aset nexts child none)
-      (if (== last none)
-        (aset firsts parent child)
-        (aset nexts last child))
-      (aset lasts parent child))
+    (let [^longs ns nodes] (arena-append ns parent child))
     this)
 
-  (push [this ^long parent ^long kept ^long start ^long end]
-    (let [id (.make this kept start end)]
-      (.append this parent id)
-      id))
+  (push [this ^long parent ^long kept ^long span]
+    (let [^longs ns0 nodes
+          ^long c count
+          ^longs ns (if (> (* (inc c) 11) (alength ns0))
+                      (let [cap (quot (alength ns0) 11)
+                            grown (Arrays/copyOf ns0 (* 11 (max (inc c) (* 2 cap) 32)))]
+                        (set! nodes grown)
+                        grown)
+                      ns0)
+          new-count (arena-push ns c parent kept
+                                (rem span 4294967296)
+                                (quot span 4294967296))]
+      (set! count new-count)
+      (dec new-count)))
 
   (unlink [this ^long node]
-    (let [parent (aget parents node)
-          prev (aget prevs node)
-          next (aget nexts node)]
-      (if (== prev none)
-        (when (not= parent none)
-          (aset firsts parent next))
-        (aset nexts prev next))
-      (if (== next none)
-        (when (not= parent none)
-          (aset lasts parent prev))
-        (aset prevs next prev))
-      (aset parents node none)
-      (aset prevs node none)
-      (aset nexts node none)
-      this))
+    (let [^longs ns nodes] (arena-unlink ns node))
+    this)
 
   (insert-after [this ^long sibling ^long node]
-    (let [parent (aget parents sibling)
-          next (aget nexts sibling)]
-      (aset parents node parent)
-      (aset prevs node sibling)
-      (aset nexts node next)
-      (aset nexts sibling node)
-      (if (== next none)
-        (when (not= parent none)
-          (aset lasts parent node))
-        (aset prevs next node))
-      this))
+    (let [^longs ns nodes] (arena-insert-after ns sibling node))
+    this)
 
   (adopt [this ^long into ^long from ^long until]
-    (loop [child (aget nexts from)]
-      (when (and (not= child none) (not= child until))
-        (let [next (aget nexts child)]
-          (.unlink this child)
-          (.append this into child)
-          (recur next))))
+    (let [^longs ns nodes] (arena-adopt ns into from until))
     this)
+
+  (kind [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-kind))))
+
+  (tag [this ^long id] (let [^longs ns nodes] (bit-and 0xff (aget ns (+ (* id stride) f-kind)))))
+
+  (num [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-num))))
+
+  (parent [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-parent))))
+
+  (prev [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-prev))))
+
+  (next [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-next))))
+
+  (first [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-first))))
+
+  (last [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-last))))
+
+  (span-start [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-span-s))))
+
+  (span-end [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-span-e))))
+
+  (extra-start [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-extra-s))))
+
+  (extra-end [this ^long id] (let [^longs ns nodes] (aget ns (+ (* id stride) f-extra-e))))
+
+  (set-kind [this ^long id ^long kept] (let [^longs ns nodes] (aset ns (+ (* id stride) f-kind) kept)) this)
+
+  (set-tag [this ^long id ^long tag]
+    (let [^longs ns nodes
+          at (+ (* id stride) f-kind)]
+      (aset ns at (bit-or tag (bit-and 0xffffff00 (aget ns at)))))
+    this)
+
+  (set-num [this ^long id ^long n] (let [^longs ns nodes] (aset ns (+ (* id stride) f-num) n)) this)
+
+  (set-span [this ^long id ^long start ^long end]
+    (let [^longs ns nodes
+          at (+ (* id stride) f-span-s)]
+      (aset ns at start)
+      (aset ns (inc at) end))
+    this)
+
+  (set-span-start [this ^long id ^long start]
+    (let [^longs ns nodes] (aset ns (+ (* id stride) f-span-s) start)) this)
+
+  (set-span-end [this ^long id ^long end]
+    (let [^longs ns nodes] (aset ns (+ (* id stride) f-span-e) end)) this)
+
+  (set-extra [this ^long id ^long start ^long end]
+    (let [^longs ns nodes
+          at (+ (* id stride) f-extra-s)]
+      (aset ns at start)
+      (aset ns (inc at) end))
+    this)
+
+  (set-parent [this ^long id ^long v] (let [^longs ns nodes] (aset ns (+ (* id stride) f-parent) v)) this)
+
+  (set-prev [this ^long id ^long v] (let [^longs ns nodes] (aset ns (+ (* id stride) f-prev) v)) this)
+
+  (set-next [this ^long id ^long v] (let [^longs ns nodes] (aset ns (+ (* id stride) f-next) v)) this)
+
+  (set-first [this ^long id ^long v] (let [^longs ns nodes] (aset ns (+ (* id stride) f-first) v)) this)
+
+  (set-last [this ^long id ^long v] (let [^longs ns nodes] (aset ns (+ (* id stride) f-last) v)) this)
 
   (text [this ^long start ^long end]
     (let [edge (alength bytes)]
@@ -420,6 +760,10 @@
 
   (write-source [this ^long start ^long end]
     (.append-bytes own bytes start end)
+    this)
+
+  (write-own [this ^long start ^long end]
+    (.append-from-within own start end)
     this)
 
   (write-char [this ^long c]
@@ -456,7 +800,7 @@
 (defn- arena
   "^longs with room for `n` nodes."
   [n]
-  (long-array n))
+  (long-array (* n stride)))
 
 (defn document
   "An empty document over `text`, which is cut where the tree can keep a place,
@@ -466,16 +810,17 @@
         bytes (.getBytes cut)
         room (if (< (alength bytes) short-limit) inline block)
         n (+ (quot (alength bytes) room) 32)
-        doc (Document. (arena n) (arena n) (arena n) (arena n) (arena n) (arena n)
-                       (arena n) (arena n) (arena n) (arena n) (arena n)
-                       0 cut bytes (buffer 0) [] [])]
+        ^Document doc (Document. (arena n) 0 cut bytes
+                                (buffer (if (> (alength bytes) 4096)
+                                          (min 8192 (quot (alength bytes) 8))
+                                          0)) [] [])]
     ;; The root, whose children are the document's blocks.
     (.make doc (kind :document 0) 0 0)
     doc))
 
 ;; ---- A node, as its reader walks it ---------------------------------------
 
-(deftype Node [doc ^long id]
+(deftype Node [^Document doc ^long id]
   Object
   (toString [this] (str "#jotdown/node<" (name (name-of (.kind doc id))) ">"))
 

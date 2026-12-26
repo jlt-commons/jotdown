@@ -31,8 +31,8 @@
                 :commonmark {:gfm false :forms false :math false :widgets nil}
                 :github {:gfm true :forms false :math false :widgets nil}
                 :reply {:gfm true :forms true :math true :widgets nil})
-        doc (tree/document text)
-        b (blocks/read doc reads)]
+        ^jotdown.tree.Document doc (tree/document text)
+        ^jotdown.blocks.Blocks b (blocks/read doc reads)]
     (inline/read doc (.definitions b) (.footnotes b) reads)))
 
 (defn parse
@@ -51,135 +51,135 @@
 
 (defn root
   "The document itself, whose children are its blocks."
-  [doc]
+  [^jotdown.tree.Document doc]
   (tree/root doc))
 
 (defn children
   "A node's children, in the order of the text."
-  [node]
+  [^jotdown.tree.Node node]
   (.children node))
 
 (defn first-child
   "Its first child, if it has any."
-  [node]
+  [^jotdown.tree.Node node]
   (.first-child node))
 
 (defn next
   "The sibling after this node, if there is one."
-  [node]
+  [^jotdown.tree.Node node]
   (.next node))
 
 (defn blocks
   "The top-level blocks, in order."
-  [doc]
+  [^jotdown.tree.Document doc]
   (children (root doc)))
 
 ;; ---- What a node is -------------------------------------------------------------
 
 (defn kind
   "What the node is: a keyword, `:paragraph`, `:heading`, `:list`, `:callout`, …"
-  [node]
+  [^jotdown.tree.Node node]
   (.kind node))
 
 (defn form?
   "Whether the node is one of the forms of an agent's reply, or a tab of one."
-  [node]
+  [^jotdown.tree.Node node]
   (tree/form? (.kind node)))
 
 (defn text
   "The node's own text: a text's, a code's, a block of HTML's, a formula's LaTeX,
   a block of logic's head, a value's expression. Empty for the rest."
-  [node]
+  [^jotdown.tree.Node node]
   (.text node))
 
 (defn info
   "What follows a code block's fence: its language, then anything else on the
   line."
-  [node]
+  [^jotdown.tree.Node node]
   (.info node))
 
 (defn dest
   "A link's or an image's destination."
-  [node]
+  [^jotdown.tree.Node node]
   (.dest node))
 
 (defn title
   "A link's or an image's title, a form's (the text after its marker), a tab's
   label."
-  [node]
+  [^jotdown.tree.Node node]
   (.title node))
 
 (defn name
   "A component's name, a block of logic's `each` or `if`, a colour's hue (empty
   for `.mark` alone). Empty for the rest."
-  [node]
+  [^jotdown.tree.Node node]
   (.name node))
 
 (defn attributes
   "A component's attributes, as its opening tag writes them: pairs
   `[key value]` in the order written, a value `[:text \"…\"]`, `[:word \"…\"]`,
   `[:expr \"…\"]` or `:flag`; none for the rest."
-  [node]
+  [^jotdown.tree.Node node]
   (if (= :component (.kind node))
     (widgets/attributes-of (.span-text node))
     []))
 
 (defn start
   "An ordered list's first number; a footnote's, and a reference's to it."
-  [node]
+  [^jotdown.tree.Node node]
   (.start node))
 
 (defn aligns
   "A table's alignments, one a column: `:none`, `:left`, `:center` or `:right`."
-  [node]
+  [^jotdown.tree.Node node]
   (.aligns node))
 
 (defn heading-level
   "A heading's level, 1 to 6."
-  [node]
+  [^jotdown.tree.Node node]
   (.payload node))
 
 (defn list-ordered?
   "Whether a list is numbered rather than bulleted."
-  [node]
+  [^jotdown.tree.Node node]
   (not (zero? (bit-and (.payload node) 1))))
 
 (defn list-tight?
   "Whether no blank line parts a list's items."
-  [node]
+  [^jotdown.tree.Node node]
   (not (zero? (bit-and (.payload node) 2))))
 
 (defn item-task
   "Whether a list item is a task, and whether it is done: `:none`, `:todo` or
   `:done`."
-  [node]
+  [^jotdown.tree.Node node]
   (nth tree/tasks (.payload node)))
 
 (defn row-head?
   "Whether a table row is the header row, the one above the delimiter row."
-  [node]
+  [^jotdown.tree.Node node]
   (pos? (.payload node)))
 
 (defn cell-align
   "A cell's column's alignment: `:none`, `:left`, `:center` or `:right`."
-  [node]
+  [^jotdown.tree.Node node]
   (nth tree/aligns (.payload node)))
 
 (defn callout
   "A callout's kind: `:note`, `:tip`, `:important`, `:warning` or `:caution`."
-  [node]
+  [^jotdown.tree.Node node]
   (nth tree/callouts (.payload node)))
 
 (defn color-mark?
   "Whether a coloured span is marked (`.mark`) as well as or instead of a hue."
-  [node]
+  [^jotdown.tree.Node node]
   (pos? (.payload node)))
 
 ;; ---- For tests and tools ---------------------------------------------------------
 
 (defn node-capacity
   "The room the document's arena holds for nodes, in all."
-  [doc]
+  [^jotdown.tree.Document doc]
   (.capacity doc))
 
 (def ^:private prompt-text

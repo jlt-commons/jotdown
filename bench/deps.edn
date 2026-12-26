@@ -1,0 +1,4 @@
+{:paths ["src" "../src" "../resources" "../test/resources"]
+ :deps {}
+ :jolt/build {:embed ["../resources" "../test/resources"]
+              :trace false}}
