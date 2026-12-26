@@ -3,8 +3,10 @@
   line (`jotdown.blocks`), then each paragraph's text (`jotdown.inline`), every
   node in one arena (`jotdown.tree`), a reply's forms by their markers
   (`jotdown.forms`), and the components of Generative Markdown
-  (`jotdown.widgets`). A document is written out as HTML text (`html`) or as
-  hiccup data (`hiccup`).
+  (`jotdown.widgets`). More text is read into a document with `parse*` and
+  `empty-doc`/`empty-stream`. A document is written out as HTML text (`html`,
+  `->html`) or as hiccup data (`hiccup`, `->hiccup`), the latter through the
+  customisable renderer map in `jotdown.transform`.
 
   ```clojure
   (require '[jotdown.core :as fd])

@@ -51,10 +51,11 @@ reference stays consistent):
 construct may cross chunk boundaries:
 
 ```clojure
-(-> jd/empty-stream
-    (jd/parse* "**bo")
-    (jd/parse* "ld**"))
-;;=> <p><strong>bold</strong></p>
+(jd/html
+ (-> jd/empty-stream
+     (jd/parse* "**bo")
+     (jd/parse* "ld**")))
+;;=> "<p><strong>bold</strong></p>\n"
 ```
 
 `parse*` also accepts an options map (`{:dialect :github}` or `{:opts ...}`)
@@ -93,10 +94,13 @@ Generative Markdown nodes keep a generic `:form` shape with `:kind` rather than
 styled UI elements. `html` passes raw HTML through as written; `hiccup` keeps it
 as a string, which a renderer escapes as text.
 
-`->hiccup` (and `transform`) take a map of node kind to renderer, like
-nextjournal/markdown's transform. A renderer receives a context and a node;
-`into-hiccup` renders the node's children through the same map, and `(:default
-ctx)` calls the default renderer for a node:
+`->hiccup` (and `transform`, also in `jotdown.transform`) take a map of node
+kind to renderer, like nextjournal/markdown's transform. A renderer receives a
+context and a node; `into-hiccup` renders the node's children through the same
+map, and `(:default ctx)` calls the default renderer for a node. Nextjournal's
+names for the same nodes (`:doc`, `:em`, `:ruler`, `:bullet-list`,
+`:monospace`, `:table-header`, `:table-data`, …) are also looked for in a
+custom map:
 
 ```clojure
 (jd/->hiccup
