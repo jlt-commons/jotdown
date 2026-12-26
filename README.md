@@ -23,12 +23,45 @@ the forms an agent's reply is made of. It is a port of
 `parse` reads the text as an agent's reply. `parse-as` chooses the dialect:
 `:commonmark` (the specification and nothing else), `:github` (with its tables,
 strikethrough, task lists, bare links and footnotes), or `:reply` (with the
-forms too). `parse-widgets` reads Generative Markdown: components written as
-tags, values, blocks of logic and coloured words, using the catalog of component
-names you pass it.
+forms too). `parse` also takes an options map first (`:dialect`, `:widgets`,
+`:disable-inline-formulas`, `:disable-footnotes`). `parse-widgets` reads
+Generative Markdown: components written as tags, values, blocks of logic and
+coloured words, using the catalog of component names you pass it.
 
 Any text is a document: nothing throws, and a reply cut mid-stream reads as far
 as it goes.
+
+## Incremental reading
+
+`empty-doc` and `parse*` add markdown text to a document and return the updated
+tree (the accumulated text is read again on each call, so every node span and
+reference stays consistent):
+
+```clojure
+(require '[jotdown.core :as jd])
+
+(def doc (-> jd/empty-doc
+             (jd/parse* "# Title")
+             (jd/parse* "## Section")))
+;; each string is a markdown fragment; a blank line goes between them
+;; (:h1 "Title"), (:h2 "Section")
+```
+
+`empty-stream` starts a document whose chunks are one continuous text, so a
+construct may cross chunk boundaries:
+
+```clojure
+(-> jd/empty-stream
+    (jd/parse* "**bo")
+    (jd/parse* "ld**"))
+;;=> <p><strong>bold</strong></p>
+```
+
+`parse*` also accepts an options map (`{:dialect :github}` or `{:opts ...}`)
+and `:stream true` to start a continuous document; `:separator` sets the text
+between fragments. It preserves the dialect and widget catalog of the document
+it adds to, so `(-> (jd/parse-as "" :github) (jd/parse* "..."))` stays in
+`:github`.
 
 A `Document` is one arena: every node is an index into arrays holding its kind,
 its place in the text, and its relatives. A `Node` wraps a place in it. Walk one
@@ -59,6 +92,26 @@ use ordinary hiccup spelling (`:class`, `:href`, `:disabled true`); forms and
 Generative Markdown nodes keep a generic `:form` shape with `:kind` rather than
 styled UI elements. `html` passes raw HTML through as written; `hiccup` keeps it
 as a string, which a renderer escapes as text.
+
+`->hiccup` (and `transform`) take a map of node kind to renderer, like
+nextjournal/markdown's transform. A renderer receives a context and a node;
+`into-hiccup` renders the node's children through the same map, and `(:default
+ctx)` calls the default renderer for a node:
+
+```clojure
+(jd/->hiccup
+ (assoc jd/default-hiccup-renderers
+        :document (partial jd/into-hiccup [:div.viewer])
+        :heading  (fn [ctx node] [:h2.extra (jd/into-hiccup [:span] ctx node)])
+        :rule     (constantly [:hr {:style {:border "2px dashed"}}])
+        :text     (fn [_ node] [:span {:style {:color "#71717a"}} (jd/node->text node)]))
+ "# Title\n\n---\n")
+```
+
+`->hiccup` and `->html` also accept strings. Without a renderer map `->html` is
+the specification-exact `html`; with one, the rendered Hiccup is written as
+HTML (escaping strings, as Hiccup text is). `node->text` reads a node's text
+with no formatting and `table-alignment` gives a cell's `{:text-align ...}`.
 
 ## What it reads
 

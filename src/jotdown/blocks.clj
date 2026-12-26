@@ -607,7 +607,7 @@
                                  (== 91 (if (< (inc next0) end0) (aget bs (inc next0)) 0)))
                            (.display this)
                            :none)
-          (== first 91) (if (not (zero? (bit-and flags0 1))) (.footnote this) :none)
+          (== first 91) (if (not (zero? (bit-and flags0 8))) (.footnote this) :none)
           (== first 60) (.html-block this container)
           (== first 123) (if widgets (.logic-line this) :none)
           (== first 61) (if paragraph (.setext this container) :none)
@@ -1281,7 +1281,8 @@
   [^jotdown.tree.Document doc reads]
   (let [^bytes source (.source-bytes doc)
         info (long-array (* info-size (max 64 (quot (alength source) 56))))
-        flags (+ (if (:gfm reads) 1 0) (if (:forms reads) 2 0) (if (:math reads) 4 0))
+        flags (+ (if (:gfm reads) 1 0) (if (:forms reads) 2 0) (if (:math reads) 4 0)
+                   (if (and (:gfm reads) (not (false? (:footnotes reads)))) 8 0))
         b (Blocks. source doc info (refs/refs) (notes/notes) flags (:widgets reads)
                    nil
                    0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)]

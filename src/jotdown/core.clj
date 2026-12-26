@@ -20,8 +20,54 @@
    [jotdown.hiccup :as hiccup-render]
    [jotdown.html :as html-render]
    [jotdown.inline :as inline]
+   [jotdown.transform :as transform]
    [jotdown.tree :as tree]
    [jotdown.widgets :as widgets]))
+
+(defn- dialect-reads
+  [dialect]
+  (case dialect
+    :commonmark {:gfm false :forms false :math false :widgets nil}
+    :github {:gfm true :forms false :math false :widgets nil}
+    :reply {:gfm true :forms true :math true :widgets nil}))
+
+(defn- config-for
+  "What a reader is configured with, from an options map: `:dialect`,
+  `:widgets`, `:disable-inline-formulas`, and for `parse*` how chunks join
+  (`:stream true` continues the same text; `:separator` sets the text put
+  between chunks, a blank line by default)."
+  [opts]
+  (let [opts (or opts {})
+        opts (merge (when (map? (:opts opts)) (:opts opts))
+                    (dissoc opts :opts))
+        dialect (or (:dialect opts) :reply)
+        base (dialect-reads dialect)
+        math (and (:math base) (not (:disable-inline-formulas opts)))
+        footnotes (not (:disable-footnotes opts))
+        separator (cond
+                    (contains? opts :separator) (or (:separator opts) "")
+                    (:stream opts) ""
+                    (:fragments opts) "\n\n"
+                    :else "\n\n")]
+    (assoc base
+           :dialect dialect
+           :widgets (:widgets opts)
+           :math math
+           :footnotes footnotes
+           :separator separator)))
+
+(defn- read-document
+  "`text` read with the reader configuration `config`."
+  [^String text config]
+  (let [^jotdown.tree.Document doc
+        (if (:widgets config)
+          (let [sub (widgets/parse-widgets text (:widgets config))]
+            (.set-config sub config)
+            sub)
+          (let [doc (tree/document text config)
+                ^jotdown.blocks.Blocks b (blocks/read doc config)]
+            (inline/read doc (.definitions b) (.footnotes b) config)))]
+    doc))
 
 (defn parse-as
   "`text` read as `dialect` has it: `:commonmark` (the specification and nothing
@@ -29,25 +75,68 @@
   footnotes) or `:reply` (with the forms too). Any text is a document: nothing
   fails, and a reply cut mid-stream reads as far as it goes."
   [^String text dialect]
-  (let [reads (case dialect
-                :commonmark {:gfm false :forms false :math false :widgets nil}
-                :github {:gfm true :forms false :math false :widgets nil}
-                :reply {:gfm true :forms true :math true :widgets nil})
-        ^jotdown.tree.Document doc (tree/document text)
-        ^jotdown.blocks.Blocks b (blocks/read doc reads)]
-    (inline/read doc (.definitions b) (.footnotes b) reads)))
+  (read-document text (config-for {:dialect dialect})))
 
 (defn parse
-  "`text` read as an agent's reply."
-  [text]
-  (parse-as text :reply))
+  "`text` read as an agent's reply. With `opts`: `:dialect` chooses the dialect
+  (`:commonmark`, `:github` or `:reply`), `:widgets` a component catalog,
+  `:disable-inline-formulas` turns off `$`-delimited formulas, and
+  `:disable-footnotes` turns off footnotes."
+  ([text]
+   (parse-as text :reply))
+  ([opts text]
+   (read-document text (config-for opts))))
 
 (defn parse-widgets
   "`text` read as an agent's reply (as `parse` reads it), with the components
   `widgets` names (`{:blocks [...] :inlines [...] :colors true}`), blocks of
   logic, values and, when asked, coloured words. Any text is a document."
   [text widgets]
-  (widgets/parse-widgets text widgets))
+  (read-document text (config-for {:widgets widgets})))
+
+;; ---- Incremental reading -----------------------------------------------------
+
+(def empty-doc
+  "An empty document to start `parse*` from. Each text passed to `parse*` is a
+  markdown fragment of its own: a blank line is put between fragments. Use
+  `empty-stream` for chunks of one continuous text."
+  (read-document "" (config-for {:fragments true})))
+
+(def empty-stream
+  "An empty document to start `parse*` from where each text continues the same
+  markdown, byte for byte: a construct may span chunks. Reading all chunks
+  gives the same document as reading their concatenation at once."
+  (read-document "" (config-for {:stream true})))
+
+(defn parse*
+  "Read `text` into `ctx` and return the document so far. `ctx` is a document
+  (from `empty-doc`, `empty-stream`, `parse` or `parse-as`) or an options map
+  as for `parse`. With `empty-doc` each call adds a markdown fragment, so
+
+    (-> empty-doc (parse* \"# Title\") (parse* \"## Section\"))
+
+  has two headings; with `empty-stream` chunks continue one text, so partial
+  constructs close across calls. `:separator` sets the text between fragments
+  (a blank line by default) and `:stream true` makes chunks continuous.
+
+  Supports the same options as `parse` via `{:opts {...}}` in a map `ctx`."
+  ([text]
+   (parse* empty-doc text))
+  ([ctx text]
+   (let [^jotdown.tree.Document doc
+         (cond
+           (instance? jotdown.tree.Document ctx) ctx
+           (map? ctx) (read-document "" (config-for ctx))
+           :else (throw (IllegalArgumentException.
+                         "parse* takes a document or an options map")))
+         config (or (.config doc) (config-for {}))
+         source (.source doc)
+         separator (if (pos? (.length ^String source))
+                     (let [s (:separator config)]
+                       (if (string? s) s ""))
+                     "")
+         text (if (string? text) text (str text))]
+     (read-document (str source separator text) config))))
 
 ;; ---- Writing a document -------------------------------------------------------
 
@@ -64,6 +153,69 @@
   escapes as text."
   [doc]
   (hiccup-render/render doc))
+
+(def default-hiccup-renderers
+  "The default map of node kind to Hiccup renderer, for `->hiccup`."
+  transform/default-hiccup-renderers)
+
+(defn- as-node
+  [markdown]
+  (cond
+    (string? markdown) (tree/root (parse markdown))
+    (instance? jotdown.tree.Document markdown) (tree/root markdown)
+    :else markdown))
+
+(defn transform
+  "Transform a markdown string, a Document, or a Node by rendering each node
+  with a map of node kind to renderer, returning whatever the renderer for the
+  root returns. `->hiccup` is this with Hiccup renderers; use this to target
+  other things."
+  ([renderers markdown]
+   (transform/->hiccup renderers (as-node markdown))))
+
+(defn ->hiccup
+  "Turns a markdown string, a Document, or a Node into Hiccup data. Optionally
+  takes a map of node kind to renderer first, usually
+  `default-hiccup-renderers` with some kinds replaced. A renderer is called
+  `(f ctx node)` where `ctx` carries `:renderers`, `:parent` and `:default` (a
+  function of `(ctx node)` that renders a node with its default renderer); use
+  `into-hiccup` to render a node's children with the same map."
+  ([markdown]
+   (->hiccup default-hiccup-renderers markdown))
+  ([renderers markdown]
+   (transform renderers markdown)))
+
+(defn into-hiccup
+  "Helper for a custom Hiccup renderer: takes a Hiccup vector, a context and a
+  node, and embeds the node's children into the vector, rendered through the
+  context's renderers. The node itself is not embedded, only its children (or
+  its text, for a leaf such as a formula)."
+  [markup ctx node]
+  (transform/into-markup markup ctx node))
+
+(defn node->text
+  "The text of a node, with no formatting: its own text where it has one,
+  otherwise the text of its children, a soft break reading as a space."
+  [node]
+  (transform/->text node))
+
+(def table-alignment
+  "Returns a map suitable for Hiccup attributes with a `:text-align` property
+  for a table cell, or nil when the column is not aligned."
+  transform/table-alignment)
+
+(defn ->html
+  "Turns a markdown string, a Document, or a Node into HTML text. Without a
+  renderer map, `jotdown.html/render` writes it in the form the specifications
+  expect. With a map of Hiccup renderers, as for `->hiccup`, the rendered
+  Hiccup is written as HTML."
+  ([markdown]
+   (cond
+     (string? markdown) (html-render/render (parse markdown))
+     (instance? jotdown.tree.Document markdown) (html-render/render markdown)
+     :else (html-render/hiccup->html (transform/->hiccup default-hiccup-renderers markdown))))
+  ([renderers markdown]
+   (html-render/hiccup->html (->hiccup renderers markdown))))
 
 ;; ---- Walking a document -------------------------------------------------------
 

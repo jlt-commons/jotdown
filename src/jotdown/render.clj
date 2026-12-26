@@ -66,7 +66,7 @@
 
 (def ^:private hex-digits "0123456789ABCDEF")
 
-(defn- address
+(defn address
   "A destination percent-encoded, as the specifications print it. HTML escapes
   the result when it writes the attribute; hiccup keeps it as the value."
   [^String dest]
@@ -89,7 +89,7 @@
               (.append out (.charAt hex-digits (rem byte 16)))))))
     (.toString out)))
 
-(defn- plain-text
+(defn plain-text
   "The text under `node` as it reads with no formatting."
   [^jotdown.tree.Node node]
   (let [out (StringBuilder.)]
@@ -102,7 +102,7 @@
       (walk node))
     (.toString out)))
 
-(defn- trim-trailing-newlines
+(defn trim-trailing-newlines
   [^String text]
   (let [n (.length text)]
     (loop [end n]
@@ -110,7 +110,7 @@
         (recur (dec end))
         (if (= end n) text (subs text 0 end))))))
 
-(defn- info-language
+(defn info-language
   [^jotdown.tree.Node node]
   (let [info (.info node)]
     (when-not (str/blank? info)

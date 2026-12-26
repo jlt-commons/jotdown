@@ -675,13 +675,18 @@
                    ^bytes bytes
                    ^:unsynchronized-mutable ^Buffer own
                    ^:unsynchronized-mutable titles
-                   ^:unsynchronized-mutable aligns]
+                   ^:unsynchronized-mutable aligns
+                   ^:unsynchronized-mutable config]
   Object
   (toString [this] (str "#jotdown/document<" count " nodes>"))
 
   (node-count [this] count)
 
   (set-count [this ^long n] (set! count n) nil)
+
+  (config [this] config)
+
+  (set-config [this value] (set! config value) this)
 
   (capacity [this] (quot (alength ^longs nodes) stride))
 
@@ -893,19 +898,21 @@
 
 (defn document
   "An empty document over `text`, which is cut where the tree can keep a place,
-  on a character's boundary."
-  [^String text]
-  (let [cut (if (< (.length text) most) text (subs text 0 most))
-        bytes (.getBytes cut)
-        room (if (< (alength bytes) short-limit) inline block)
-        n (+ (quot (alength bytes) room) 32)
-        ^Document doc (Document. (arena n) 0 cut bytes
-                                (buffer (if (> (alength bytes) 4096)
-                                          (min 8192 (quot (alength bytes) 8))
-                                          0)) [] [])]
-    ;; The root, whose children are the document's blocks.
-    (.make doc (kind :document 0) 0 0)
-    doc))
+  on a character's boundary. `config` is what the reader was configured with,
+  kept so `jotdown.core/parse*` can read more text into the same document."
+  ([^String text] (document text nil))
+  ([^String text config]
+   (let [cut (if (< (.length text) most) text (subs text 0 most))
+         bytes (.getBytes cut)
+         room (if (< (alength bytes) short-limit) inline block)
+         n (+ (quot (alength bytes) room) 32)
+         ^Document doc (Document. (arena n) 0 cut bytes
+                                 (buffer (if (> (alength bytes) 4096)
+                                           (min 8192 (quot (alength bytes) 8))
+                                           0)) [] [] config)]
+     ;; The root, whose children are the document's blocks.
+     (.make doc (kind :document 0) 0 0)
+     doc)))
 
 ;; ---- A node, as its reader walks it ---------------------------------------
 
