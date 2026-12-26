@@ -2,9 +2,9 @@
   "Markdown as a language model writes it, read into a tree: the blocks line by
   line (`jotdown.blocks`), then each paragraph's text (`jotdown.inline`), every
   node in one arena (`jotdown.tree`), a reply's forms by their markers
-  (`jotdown.forms`), what a model is told to write them (`prompt`), and the
-  components of Generative Markdown (`jotdown.widgets`). A document is written
-  out as HTML text (`html`) or as hiccup data (`hiccup`).
+  (`jotdown.forms`), and the components of Generative Markdown
+  (`jotdown.widgets`). A document is written out as HTML text (`html`) or as
+  hiccup data (`hiccup`).
 
   ```clojure
   (require '[jotdown.core :as fd])
