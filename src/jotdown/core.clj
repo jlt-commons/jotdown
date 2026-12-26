@@ -15,14 +15,13 @@
     (fd/title callout)) ;=> \"Downtime\"
   ```"
   (:refer-clojure :exclude [name next])
-  (:require [clojure.java.io :as io]
-            [clojure.string :as str]
-            [jotdown.blocks :as blocks]
-            [jotdown.hiccup :as hiccup-render]
-            [jotdown.html :as html-render]
-            [jotdown.inline :as inline]
-            [jotdown.tree :as tree]
-            [jotdown.widgets :as widgets]))
+  (:require
+   [jotdown.blocks :as blocks]
+   [jotdown.hiccup :as hiccup-render]
+   [jotdown.html :as html-render]
+   [jotdown.inline :as inline]
+   [jotdown.tree :as tree]
+   [jotdown.widgets :as widgets]))
 
 (defn parse-as
   "`text` read as `dialect` has it: `:commonmark` (the specification and nothing
@@ -201,11 +200,3 @@
   [^jotdown.tree.Document doc]
   (.capacity doc))
 
-(def ^:private prompt-text
-  (delay (str/trimr (slurp (io/resource "jotdown/prompt.md")))))
-
-(defn prompt
-  "What a model is told so that it writes the forms read here: a section for a
-  system prompt or a context."
-  []
-  @prompt-text)

@@ -1,5 +1,6 @@
 (ns jotdown.prompt-test
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [jotdown.core :as fd]
             [jotdown.forms :as forms]))
@@ -15,18 +16,19 @@
 (defn- examples
   "The examples: each run of lines set in under a rule, as written at the left edge."
   []
-  (loop [lines (concat (str/split-lines (fd/prompt)) ["" ""])
-         found [] open (StringBuilder.)]
-    (if (empty? lines)
-      found
-      (let [line (first lines)
-            shown (and (.startsWith ^String line "  ") (subs line 2))]
-        (cond
-          shown (recur (rest lines) found (.append open (str shown "\n")))
-          (and (str/blank? line) (pos? (.length open)) (not (.endsWith (.toString open) "\n\n")))
-          (recur (rest lines) found (.append open "\n"))
-          (zero? (.length open)) (recur (rest lines) found open)
-          :else (recur (rest lines) (conj found (.toString open)) (StringBuilder.)))))))
+  (let [prompt (str/trimr (slurp (io/resource "jotdown/prompt.md")))]
+    (loop [lines (concat (str/split-lines prompt) ["" ""])
+          found [] open (StringBuilder.)]
+     (if (empty? lines)
+       found
+       (let [line (first lines)
+             shown (and (.startsWith ^String line "  ") (subs line 2))]
+         (cond
+           shown (recur (rest lines) found (.append open (str shown "\n")))
+           (and (str/blank? line) (pos? (.length open)) (not (.endsWith (.toString open) "\n\n")))
+           (recur (rest lines) found (.append open "\n"))
+           (zero? (.length open)) (recur (rest lines) found open)
+           :else (recur (rest lines) (conj found (.toString open)) (StringBuilder.))))))))
 
 (defn- quotes
   [node]
@@ -34,7 +36,8 @@
      (reduce + (map quotes (fd/children node)))))
 
 (deftest every-form-read-is-taught-and-every-marker-taught-is-read
-  (let [taught (markers (fd/prompt))]
+  (let [prompt (str/trimr (slurp (io/resource "jotdown/prompt.md")))
+        taught (markers prompt)]
     (doseq [[name _ _] forms/forms]
       (is (some? (some #{name} taught)) (str "[!" name "] is read but not taught")))
     (doseq [name taught]
