@@ -65,12 +65,13 @@
 (deftype Stacks [^:unsynchronized-mutable ^longs delims ^:unsynchronized-mutable ^long delim-count
                  ^:unsynchronized-mutable ^longs brackets ^:unsynchronized-mutable ^long bracket-count
                  ^:unsynchronized-mutable ^long spent ^:unsynchronized-mutable ^long live
-                 ^longs ticks ^longs dollars]
+                 ^longs ticks ^longs dollars ^longs lowest]
   Object
   (delims-array [this] delims)
   (brackets-array [this] brackets)
   (ticks-array [this] ticks)
   (dollars-array [this] dollars)
+  (lowest-array [this] lowest)
   (clear-brackets [this]
     (set! bracket-count 0)
     (set! spent 0)
@@ -92,7 +93,8 @@
 (defn stacks
   "The stacks one block's inlines are read with, kept from block to block."
   []
-  (Stacks. (long-array 0) 0 (long-array 0) 0 0 0 (long-array runs-max) (long-array runs-max)))
+  (Stacks. (long-array 0) 0 (long-array 0) 0 0 0 (long-array runs-max) (long-array runs-max)
+           (long-array 14)))
 
 (defn- d
   [^longs delims ^long at ^long slot]
@@ -161,6 +163,9 @@
 (def ^:private t-footnote (tree/kind-tags :footnote))
 (def ^:private t-cell (tree/kind-tags :cell))
 
+(def ^:private b-http-prefix (.getBytes "http://"))
+(def ^:private no-single-none 1125899906842624)
+
 (declare process run paragraph row blocks-in text-in inline-link named
          bracketed math delims code note color open value close angle bare
          reference line-break backslash noted single component nested look closer written lines-joined)
@@ -176,7 +181,17 @@
                  ^:unsynchronized-mutable ^long note-stop
                  ^:unsynchronized-mutable ^long apart
                  ^:unsynchronized-mutable ^long depth
-                 ^:unsynchronized-mutable ^long spans]
+                 ^:unsynchronized-mutable ^long spans
+                 ^:unsynchronized-mutable ^long link-ds
+                 ^:unsynchronized-mutable ^long link-de
+                 ^:unsynchronized-mutable ^long link-ts
+                 ^:unsynchronized-mutable ^long link-te
+                 ^:unsynchronized-mutable ^longs delims
+                 ^:unsynchronized-mutable ^long delim-count
+                 ^:unsynchronized-mutable ^longs brackets
+                 ^:unsynchronized-mutable ^long bracket-count
+                 ^:unsynchronized-mutable ^long spent
+                 ^:unsynchronized-mutable ^long live]
   Object
   (document [this] doc)
   (definitions [this] refs)
@@ -186,8 +201,8 @@
   (widgets [this] widgets)
   (stops [this] table)
   (push-node [this kept ^long start ^long end]
-    (let [s (+ base start)
-          e (+ base end)]
+    (let [^long s (+ (long base) start)
+          ^long e (+ (long base) end)]
       (.push doc parent kept (+ s (* e 4294967296)))))
   (push-abs-node [this kept ^long start ^long end]
     (.push doc parent kept (+ start (* end 4294967296))))
@@ -196,171 +211,477 @@
     (set! from to)
     nil)
   (flush-text-to [this ^long end]
-    (when (> end from)
-      (let [s (+ base from)
-            e (+ base end)]
-        (.push doc parent k-text (+ s (* e 4294967296))))
-      nil))
+    (let [^long f from]
+      (when (> end f)
+        (let [^long b base
+              ^long s (+ b f)
+              ^long e (+ b end)]
+          (.push doc parent k-text (+ s (* e 4294967296))))
+        nil)))
+  (line-break [this]
+    (let [^bytes bs text
+          ^long p pos
+          ^long f from
+          ^long end (loop [^long end p]
+                      (if (and (> end f) (== 32 (aget bs (dec end))))
+                        (recur (dec end))
+                        end))
+          hard? (>= (- p end) 2)
+          ^jotdown.tree.Document d doc
+          ^long b base
+          ^long par parent
+          ^long n (alength bs)]
+      (when (> end f)
+        (.push d par k-text (+ (+ b f) (* (+ b end) 4294967296))))
+      (.push d par (if hard? k-hard-break k-soft-break)
+             (+ (+ b p) (* (+ b p) 4294967296)))
+      (let [^long to (loop [^long i (inc p)]
+                       (if (< i n)
+                         (let [c (aget bs i)]
+                           (if (or (== c 32) (== c 9))
+                             (recur (inc i))
+                             i))
+                         i))]
+        (set! pos to)
+        (set! from to)))
+    nil)
+  (process [this ^long bottom]
+    (let [^long dc delim-count
+          ^long keep (if (= bottom no) 0 (inc bottom))]
+      (when (> dc keep)
+        (let [^longs ds delims
+              ^long marks (loop [^long i keep ^long total 0]
+                            (if (< i dc)
+                              (recur (inc i) (+ total (aget ds (+ (* i d-size) d-count))))
+                              total))
+              ^jotdown.tree.Document d doc
+              ^longs lowest (.lowest-array stacks)]
+          (.reserve d (quot marks 2))
+          (let [^longs nodes (.nodes-array d)
+                ^long r (tree/process-emphasis! nodes (.node-count d) ds
+                                                dc bottom lowest
+                                                k-strike k-strong k-emphasis)]
+            (.set-count d (rem r 4294967296))
+            (set! delim-count (quot r 4294967296))))))
+    nil)
   (delims [this ^long mark]
     (let [^bytes bs text
-          start pos
-          r (scan/classify-delims bs start mark)
-          cnt (bit-and r 0xffffff)
-          flags (unsigned-bit-shift-right r 24)
-          end (+ start cnt)]
+          ^long start pos
+          ^long r (scan/classify-delims bs start mark)
+          ^long cnt (bit-and r 0xffffff)
+          ^long flags (quot r 16777216)
+          ^long end (+ start cnt)]
       (if (zero? (bit-and flags 4))
         (set! pos end)
-        (do
-          (when (> start from)
-            (let [s (+ base from)
-                  e (+ base start)]
-              (.push doc parent k-text (+ s (* e 4294967296)))))
-          (let [node (.push doc parent k-text (+ (+ base start) (* (+ base end) 4294967296)))
-                ^Stacks s stacks
-                ^longs delims0 (.delims-array s)
-                at (.delim-count s)
-                ^longs delims (if (>= (inc at) (quot (alength delims0) d-size))
-                                (let [grown (Arrays/copyOf delims0 (* d-size (max stack-room (* 2 (inc at)))))]
-                                  (set! (.delims s) grown)
-                                  grown)
-                                delims0)
-                b0 (* at d-size)
-                prev (if (zero? at) no (dec at))]
+        (let [^jotdown.tree.Document d doc
+              ^long b base
+              ^long par parent
+              ^long fr from]
+          (when (> start fr)
+            (let [^long s (+ b fr)
+                  ^long e (+ b start)]
+              (.push d par k-text (+ s (* e 4294967296)))))
+          (let [^long node (.push d par k-text (+ (+ b start) (* (+ b end) 4294967296)))
+                ^longs delims0 delims
+                ^long at delim-count
+                ^longs ds (if (>= (* (inc at) d-size) (alength delims0))
+                            (let [^longs grown (Arrays/copyOf delims0 (* d-size (max stack-room (* 2 (inc at)))))]
+                              (set! delims grown)
+                              (set! (.delims stacks) grown)
+                              grown)
+                            delims0)
+                ^long b0 (* at d-size)
+                ^long prev (if (zero? at) no (dec at))]
             (when (pos? at)
-              (aset delims (+ (* prev d-size) d-next) at))
-            (aset delims b0 node)
-            (aset delims (+ b0 1) mark)
-            (aset delims (+ b0 2) cnt)
-            (aset delims (+ b0 3) cnt)
-            (aset delims (+ b0 4) (if (zero? (bit-and flags 1)) 0 1))
-            (aset delims (+ b0 5) (if (zero? (bit-and flags 2)) 0 1))
-            (aset delims (+ b0 6) prev)
-            (aset delims (+ b0 7) no)
-            (set! (.delim-count s) (inc at)))
+              (aset ds (+ (* prev d-size) d-next) at))
+            (aset ds b0 node)
+            (aset ds (+ b0 1) mark)
+            (aset ds (+ b0 2) cnt)
+            (aset ds (+ b0 3) cnt)
+            (aset ds (+ b0 4) (if (zero? (bit-and flags 1)) 0 1))
+            (aset ds (+ b0 5) (if (zero? (bit-and flags 2)) 0 1))
+            (aset ds (+ b0 6) prev)
+            (aset ds (+ b0 7) no)
+            (set! delim-count (inc at)))
           (set! apart 1)
           (set! pos end)
           (set! from end)))
       nil))
   (run [this]
     (let [^bytes bs text
-          n (alength bs)
+          ^long n (alength bs)
           ^longs tbl table]
       (loop []
-        (let [at (scan/stop bs pos tbl)]
+        (let [^long at (scan/stop bs (long pos) tbl)]
           (when (>= at 0)
             (set! pos at)
-            (let [c (aget bs at)
-                  next (if (< (inc at) n) (aget bs (inc at)) 0)]
+            (let [^long c (aget bs at)
+                  ^long next (if (< (inc at) n) (aget bs (inc at)) 0)]
               (case (long c)
-                10 (line-break this)
-                92 (when-not (and (== next 40) (bracketed this))
-                     (backslash this))
-                96 (.code this)
-                36 (math this)
                 (42 95 126) (.delims this c)
-                91 (if (== next 94) (note this) (when-not (color this) (open this 1)))
-                123 (value this)
-                33 (if (and (== next 91) (not (noted this (+ at 2))))
-                     (open this 2)
-                     (set! pos (inc at)))
                 93 (.close this)
-                60 (angle this)
+                10 (.line-break this)
+                91 (if (== next 94)
+                     (note this)
+                     (if (and widgets (color this))
+                       nil
+                       (.open this 1)))
+                58 (if (and (== next 47) (< (+ at 2) n) (== 47 (aget bs (+ at 2))))
+                     (.bare this)
+                     (set! pos (inc at)))
+                96 (.code this)
                 38 (if (or (scan/is-ascii-alphanumeric next) (== next 35))
                      (.reference this)
                      (set! pos (inc at)))
-                58 (if (and (== next 47) (< (+ at 2) n) (== 47 (aget bs (+ at 2))))
-                     (bare this)
+                60 (angle this)
+                92 (when-not (and (== next 40) (bracketed this))
+                     (backslash this))
+                36 (math this)
+                123 (value this)
+                33 (if (and (== next 91) (not (noted this (+ at 2))))
+                     (.open this 2)
                      (set! pos (inc at)))
                 119 (if (and (== next 119)
                              (< (+ at 3) n)
                              (== 119 (aget bs (+ at 2)))
                              (== 46 (aget bs (+ at 3))))
-                      (bare this)
+                      (.bare this)
                       (set! pos (inc at)))
                 (set! pos (inc at))))
             (recur))))
       (.flush-text-to this n)
-      (process this no)
-      (when (= 1 apart)
+      (.process this no)
+      (when (== 1 (long apart))
         (tree/merge-texts! doc parent t-text))
       nil))
   (reference [this]
-    (let [^jotdown.tree.Document d doc
-          ^bytes bs text
-          start0 (.own-length d)]
-      (.room d)
-      (let [end (entity/entity bs pos (.own-buffer d))]
-        (if end
-          (do (.flush-text-to this pos)
-              (let [s1 (+ edge start0)
-                    e1 (+ edge (.own-length d))]
-                (.push-abs-node this k-text s1 e1))
-              (set! pos end)
-              (set! from end))
-          (set! pos (inc pos)))))
-    nil)
+    (let [^bytes bs text
+          ^long p pos
+          ^long n (alength bs)
+          ^long b1 (if (< (inc p) n) (bit-and (aget bs (inc p)) 0xff) 0)
+          ^long fast (cond
+                       (and (== b1 97) (< (+ p 4) n)
+                            (== 109 (bit-and (aget bs (+ p 2)) 0xff))
+                            (== 112 (bit-and (aget bs (+ p 3)) 0xff))
+                            (== 59 (bit-and (aget bs (+ p 4)) 0xff)))
+                       (+ 38 (* (+ p 5) 4294967296))
+                       (and (== b1 108) (< (+ p 3) n)
+                            (== 116 (bit-and (aget bs (+ p 2)) 0xff))
+                            (== 59 (bit-and (aget bs (+ p 3)) 0xff)))
+                       (+ 60 (* (+ p 4) 4294967296))
+                       (and (== b1 103) (< (+ p 3) n)
+                            (== 116 (bit-and (aget bs (+ p 2)) 0xff))
+                            (== 59 (bit-and (aget bs (+ p 3)) 0xff)))
+                       (+ 62 (* (+ p 4) 4294967296))
+                       (and (== b1 113) (< (+ p 5) n)
+                            (== 117 (bit-and (aget bs (+ p 2)) 0xff))
+                            (== 111 (bit-and (aget bs (+ p 3)) 0xff))
+                            (== 116 (bit-and (aget bs (+ p 4)) 0xff))
+                            (== 59 (bit-and (aget bs (+ p 5)) 0xff)))
+                       (+ 34 (* (+ p 6) 4294967296))
+                       (and (== b1 110) (< (+ p 5) n)
+                            (== 98 (bit-and (aget bs (+ p 2)) 0xff))
+                            (== 115 (bit-and (aget bs (+ p 3)) 0xff))
+                            (== 112 (bit-and (aget bs (+ p 4)) 0xff))
+                            (== 59 (bit-and (aget bs (+ p 5)) 0xff)))
+                       (+ 160 (* (+ p 6) 4294967296))
+                       :else 0)]
+      (if (pos? fast)
+        (let [^long code (rem fast 4294967296)
+              ^long end (quot fast 4294967296)
+              ^jotdown.tree.Document d doc
+              ^long start0 (.own-length d)
+              ^long b base
+              ^long f from
+              ^long e0 edge]
+          (let [^jotdown.tree.Buffer out (.own-buffer d)]
+            (if (< code 0x80)
+              (.append-byte out code)
+              (.append-char out code)))
+          (when (> p f)
+            (.push d parent k-text (+ (+ b f) (* (+ b p) 4294967296))))
+          (let [^long s1 (+ e0 start0)
+                ^long e1 (+ e0 (.own-length d))]
+            (.push d parent k-text (+ s1 (* e1 4294967296))))
+          (set! pos end)
+          (set! from end))
+        (let [^jotdown.tree.Document d doc
+              ^long start0 (.own-length d)
+              ^long b base
+              ^long f from
+              ^long e0 edge]
+          (if-let [end (entity/entity bs p (.own-buffer d))]
+            (let [^long e2 end]
+              (when (> p f)
+                (.push d parent k-text (+ (+ b f) (* (+ b p) 4294967296))))
+              (let [^long s1 (+ e0 start0)
+                    ^long e1 (+ e0 (.own-length d))]
+                (.push d parent k-text (+ s1 (* e1 4294967296))))
+              (set! pos e2)
+              (set! from e2))
+            (set! pos (inc p)))))
+      nil))
   (code [this]
     (let [^bytes bs text
-          p pos
-          run (scan/run-at bs p 96)
-          start (+ p run)
-          end (closer this bs 96 run start (.ticks-array stacks) false)
-          after (+ end run)
-          strip (and (>= end 0)
-                     (or (== 32 (aget bs start)) (== 10 (aget bs start)))
-                     (or (== 32 (aget bs (dec end))) (== 10 (aget bs (dec end))))
-                     (scan/any-not-space-newline? bs start end))]
+          ^long p pos
+          ^long run (scan/run-at bs p 96)
+          ^long start (+ p run)
+          ^Stacks s stacks
+          ^longs ticks (.ticks-array s)
+          ^long state runs
+          ^long end (if (>= run runs-max)
+                      -1
+                      (let [skip? (cond
+                                    (= state runs-unread)
+                                    (do (scan/fill-longs ticks 0)
+                                        (set! runs runs-some)
+                                        false)
+                                    (and (= state runs-all) (< (aget ticks run) start)) true
+                                    :else false)]
+                        (if skip?
+                          -1
+                          (let [^long found (scan/find-run bs start 96 run ticks)]
+                            (if (< found 0)
+                              (do (set! runs runs-all) -1)
+                              found)))))
+          ^long after (+ end run)
+          ^boolean strip (and (>= end 0)
+                              (or (== 32 (aget bs start)) (== 10 (aget bs start)))
+                              (or (== 32 (aget bs (dec end))) (== 10 (aget bs (dec end))))
+                              (scan/any-not-space-newline? bs start end))
+          ^jotdown.tree.Document d doc
+          ^long b base
+          ^long f from
+          ^long e0 edge
+          ^long par parent]
       (if (< end 0)
         (set! pos start)
-        (let [s0 (if strip (inc start) start)
-              e0 (if strip (dec end) end)]
-          (.flush-text-to this p)
-          (if (>= (scan/find-until bs s0 e0 10) 0)
-            (let [[ws we] (written this (fn [^jotdown.tree.Buffer out]
-                                          (lines-joined bs out s0 e0)))]
-              (.push-abs-node this k-code ws we))
-            (.push-node this k-code s0 e0))
+        (let [^long s0 (if strip (inc start) start)
+              ^long e1 (if strip (dec end) end)]
+          (when (> p f)
+            (.push d par k-text (+ (+ b f) (* (+ b p) 4294967296))))
+          (if (>= (scan/find-until bs s0 e1 10) 0)
+            (let [^long start0 (.own-length d)]
+              (lines-joined bs (.own-buffer d) s0 e1)
+              (.push d par k-code (+ (+ e0 start0) (* (+ e0 (.own-length d)) 4294967296))))
+            (.push d par k-code (+ (+ b s0) (* (+ b e1) 4294967296))))
           (set! pos after)
           (set! from after)))
       nil))
+  (open [this ^long len]
+    (let [^long at pos
+          ^jotdown.tree.Document d doc
+          ^long b base
+          ^long f from
+          ^long par parent]
+      (when (> at f)
+        (.push d par k-text (+ (+ b f) (* (+ b at) 4294967296))))
+      (let [^long node (.push d par k-text (+ (+ b at) (* (+ b (+ at len)) 4294967296)))]
+        (set! apart 1)
+        (set! pos (+ at len))
+        (set! from (+ at len))
+        (let [^long at2 bracket-count
+              ^long image (if (== len 2) 1 0)
+              ^longs brackets0 brackets
+              ^longs bs (if (>= (* (inc at2) b-size) (alength brackets0))
+                          (let [^longs grown (Arrays/copyOf brackets0 (* b-size (max stack-room (* 2 (inc at2)))))]
+                            (set! brackets grown)
+                            (set! (.brackets stacks) grown)
+                            grown)
+                          brackets0)
+              ^long base0 (* at2 b-size)
+              ^long dcount delim-count]
+          (when (pos? at2)
+            (aset bs (+ (* (dec at2) b-size) b-followed) 1))
+          (aset bs base0 node)
+          (aset bs (+ base0 b-image) image)
+          (aset bs (+ base0 b-delim) (if (zero? dcount) no (dec dcount)))
+          (aset bs (+ base0 b-at) (+ at len))
+          (aset bs (+ base0 b-followed) 0)
+          (set! bracket-count (inc at2))
+          (set! live (+ live (if (zero? image) 1 0))))))
+    nil)
+  (bare [this]
+    (let [^long here pos
+          ^bytes bs text
+          ^long c (aget bs here)
+          ^long scheme (if (== c 119)
+                         0
+                         (cond
+                           (and (>= here 5)
+                                (== 104 (aget bs (- here 5)))
+                                (== 116 (aget bs (- here 4)))
+                                (== 116 (aget bs (- here 3)))
+                                (== 112 (aget bs (- here 2)))
+                                (== 115 (aget bs (dec here)))) 5
+                           (and (>= here 4)
+                                (== 104 (aget bs (- here 4)))
+                                (== 116 (aget bs (- here 3)))
+                                (== 116 (aget bs (- here 2)))
+                                (== 112 (aget bs (dec here)))) 4
+                           (and (>= here 3)
+                                (== 102 (aget bs (- here 3)))
+                                (== 116 (aget bs (- here 2)))
+                                (== 112 (aget bs (dec here)))) 3
+                           :else 0))]
+      (if (and (zero? scheme) (not= c 119))
+        (set! pos (inc here))
+        (let [^long at (- here scheme)
+              ^long last (if (pos? at) (bit-and 0xff (aget bs (dec at))) 32)
+              ^long prefix (if (pos? scheme) (+ scheme 3) 4)
+              starts (if (pos? scheme)
+                       (let [angle (or (== last 60)
+                                       (and (>= at 4)
+                                            (== 38 (aget bs (- at 4)))
+                                            (== 108 (aget bs (- at 3)))
+                                            (== 116 (aget bs (- at 2)))
+                                            (== 59 (aget bs (dec at)))))]
+                         (and (not (or (<= 65 last 90) (<= 97 last 122))) (not angle)))
+                       (or (== last 32) (== last 9) (== last 10)
+                           (== last 13) (== last 11) (== last 12)
+                           (== last 42) (== last 95) (== last 126) (== last 40)))
+              ^long end (if (and starts (zero? live))
+                          (scan/address-end bs at prefix)
+                          at)]
+          (if (<= end (+ at prefix))
+            (set! pos (inc here))
+            (let [^long b base
+                  ^long f from]
+              (when (> at f)
+                (.push doc parent k-text (+ (+ b f) (* (+ b at) 4294967296))))
+              (set! pos at)
+              (set! from at)
+              (let [^long src-s (+ b at)
+                    ^long src-e (+ b end)
+                    ^long e0 edge
+                    ^jotdown.tree.Document d doc
+                    ^long par parent]
+                (if (zero? scheme)
+                  (let [^long start0 (.own-length d)]
+                    (let [^jotdown.tree.Buffer out (.own-buffer d)]
+                      (.append-bytes out b-http-prefix 0 7)
+                      (.append-bytes out bs at end))
+                    (let [^long node (.push d par k-link (+ b (* b 4294967296)))]
+                      (.set-extra d node (+ e0 start0) (+ e0 (.own-length d)))
+                      (.push d node k-text (+ src-s (* src-e 4294967296)))))
+                  (let [^long node (.push d par k-link (+ b (* b 4294967296)))]
+                    (.set-extra d node src-s src-e)
+                    (.push d node k-text (+ src-s (* src-e 4294967296)))))
+                (set! pos end)
+                (set! from end)))))))
+    nil)
+  (inline-link [this ^long at]
+    (let [^bytes bs text
+          ^long n (alength bs)
+          ^long spaced0 (link/spnl bs (inc at) n)
+          ^long d (link/destination bs spaced0 n)]
+      (if (< d 0)
+        -1
+        (let [^long angle (quot d 4294967296)
+              ^long dest-end (- (rem d 4294967296) 1)
+              ^long dest-start (+ spaced0 angle)
+              ^long dest-after (+ dest-end angle)
+              ^long spaced (link/spnl bs dest-after n)
+              ^long t (if (> spaced dest-after) (long (or (link/title bs spaced n) -1)) -1)
+              ^long end (link/spnl bs (if (>= t 0) (inc t) spaced) n)]
+          (if (not= 41 (scan/byte-of bs end))
+            -1
+            (let [^jotdown.tree.Document d0 doc
+                  ^long b base
+                  ^long e0 edge]
+              (if (entity/escaped bs dest-start dest-end)
+                (let [^long start0 (.own-length d0)]
+                  (entity/unescape bs dest-start dest-end (.own-buffer d0))
+                  (set! link-ds (+ e0 start0))
+                  (set! link-de (+ e0 (.own-length d0))))
+                (do (set! link-ds (+ b dest-start))
+                    (set! link-de (+ b dest-end))))
+              (if (>= t 0)
+                (let [^long ts (inc spaced) ^long te t]
+                  (if (entity/escaped bs ts te)
+                    (let [^long start0 (.own-length d0)]
+                      (entity/unescape bs ts te (.own-buffer d0))
+                      (set! link-ts (+ e0 start0))
+                      (set! link-te (+ e0 (.own-length d0))))
+                    (do (set! link-ts (+ b ts))
+                        (set! link-te (+ b te)))))
+                (set! link-ts -1))
+              (inc end)))))))
+  (named [this ^long opener ^long start]
+    (if (refs/none? refs)
+      -1
+      (let [^bytes bs text
+            ^longs brs brackets
+            label (link/label-end bs (inc start))
+            key (cond
+                  (and label (> (- label start) 3))
+                  (String. ^bytes (Arrays/copyOfRange bs (+ start 2) (dec label)))
+                  (or (nil? label) (<= (- label start) 3))
+                  (when (zero? (aget brs (+ (* opener b-size) b-followed)))
+                    (String. ^bytes (Arrays/copyOfRange bs (aget brs (+ (* opener b-size) b-at)) start)))
+                  :else nil)]
+        (if-let [definition (when key (refs/get-def refs key))]
+          (let [dest (:dest definition)
+                title (:title definition)]
+            (set! link-ds (nth dest 0))
+            (set! link-de (nth dest 1))
+            (if title
+              (do (set! link-ts (nth title 0))
+                  (set! link-te (nth title 1)))
+              (set! link-ts -1))
+            (if label (long label) (inc start)))
+          -1))))
   (close [this]
-    (let [start0 pos
-          ^Stacks s stacks]
-      (if (zero? (.bracket-count s))
+    (let [^long start0 pos]
+      (if (zero? bracket-count)
         (set! pos (inc start0))
-        (let [r (.pop-bracket s)
-              at2 (rem r 4294967296)
-              active (>= r 4294967296)
-              ^longs brackets (.brackets-array s)
-              b0 (* at2 b-size)
-              image (aget brackets (+ b0 b-image))
-              found (when active
-                      (or (when (== 40 (scan/byte-of text (inc start0)))
-                            (inline-link this (inc start0)))
-                          (named this at2 start0)))]
-          (if (nil? found)
+        (let [^long at (dec bracket-count)
+              ^long image (aget brackets (+ (* at b-size) b-image))
+              active (or (== 1 image) (>= at spent))
+              _ (do (set! bracket-count at)
+                    (set! live (- live (if (and active (zero? image)) 1 0)))
+                    (set! spent (min spent at)))
+              ^long at2 at
+              ^long b0 (* at2 b-size)
+              ^long end (if-not active
+                          -1
+                          (let [^long e (if (== 40 (scan/byte-of text (inc start0)))
+                                          (.inline-link this (inc start0))
+                                          -1)]
+                            (if (>= e 0) e (.named this at2 start0))))]
+          (if (< end 0)
             (set! pos (inc start0))
-            (let [[dest title end] found
-                  ^jotdown.tree.Document d doc
+            (let [^jotdown.tree.Document d doc
                   image? (= 1 image)
-                  node (.make d (if image? k-image k-link) 0 0)
-                  opener-node (aget brackets (+ b0 b-node))
-                  opener-delim (aget brackets (+ b0 b-delim))]
-              (.set-extra d node (first dest) (second dest))
-              (when title
-                (.set-num d node (.push-title d (first title) (second title))))
-              (when (> start0 from)
-                (let [s1 (+ base from)
-                      e1 (+ base start0)]
-                  (.push d parent k-text (+ s1 (* e1 4294967296)))))
+                  ^long node (.make d (if image? k-image k-link) 0 0)
+                  ^long opener-node (aget brackets (+ b0 b-node))
+                  ^long opener-delim (aget brackets (+ b0 b-delim))
+                  ^long ds link-ds
+                  ^long de link-de
+                  ^long ts link-ts
+                  ^long te link-te
+                  ^long b base
+                  ^long f from
+                  ^long par parent]
+              (.set-extra d node ds de)
+              (when (>= ts 0)
+                (.set-num d node (.push-title d ts te)))
+              (when (> start0 f)
+                (let [^long s1 (+ b f)
+                      ^long e1 (+ b start0)]
+                  (.push d par k-text (+ s1 (* e1 4294967296)))))
               (.adopt d node opener-node tree/none)
               (.insert-after d opener-node node)
               (.unlink d opener-node)
-              (process this opener-delim)
+              (.process this opener-delim)
               (when-not image?
-                (.spend-all s))
+                (set! spent bracket-count)
+                (set! live 0))
               (set! pos end)
-              (set! from end))))))))
+              (set! from end)))))))
+
+  )
+
 ;; ---- Reading the text --------------------------------------------------------
 
 (defn- span
@@ -396,7 +717,6 @@
   [^Inline in write]
   (let [^jotdown.tree.Document doc (.document in)
         start (.own-length doc)]
-    (.room doc)
     (write (.own-buffer doc))
     [(+ (.edge in) start) (+ (.edge in) (.own-length doc))]))
 
@@ -424,17 +744,7 @@
       (recur (inc i))
       i)))
 
-(defn- line-break
-  [^Inline in]
-  (let [^bytes text (.source in)
-        end (loop [end (.pos in)]
-              (if (and (> end (.from in)) (== 32 (aget text (dec end))))
-                (recur (dec end))
-                end))
-        hard (>= (- (.pos in) end) 2)]
-    (flush-text in end)
-    (push in (if hard k-hard-break k-soft-break) (.pos in) (.pos in))
-    (moved in (skip-spaces in (inc (.pos in))))))
+
 
 (defn- backslash
   [^Inline in]
@@ -496,28 +806,7 @@
 
 ;; ---- Emphasis ----------------------------------------------------------------
 
-(defn- process
-  "The delimiters above `bottom` matched into emphasis, and taken off the stack."
-  [^Inline in ^long bottom]
-  (let [^Stacks s (.stack in)
-        delim-count (.delim-count s)
-        keep (if (= bottom no) 0 (inc bottom))]
-    (when (> delim-count keep)
-      (let [^longs delims (.delims-array s)
-            marks (loop [i keep total 0]
-                    (if (< i delim-count)
-                      (recur (inc i) (+ total (aget delims (+ (* i d-size) d-count))))
-                      total))
-            ^jotdown.tree.Document doc (.document in)
-            ^longs lowest (long-array 14)]
-        ;; Every wrap makes one node and spends at least two marks.
-        (.reserve doc (quot marks 2))
-        (let [^longs nodes (.nodes-array doc)
-              r (tree/process-emphasis! nodes (.node-count doc) delims
-                                        delim-count bottom lowest
-                                        k-strike k-strong k-emphasis)]
-          (.set-count doc (bit-and r 0xffffffff))
-          (set! (.delim-count s) (unsigned-bit-shift-right r 32)))))))
+
 
 ;; ---- Links and images ---------------------------------------------------------
 
@@ -526,79 +815,16 @@
   [^Stacks s]
   (pos? (.live s)))
 
-(defn- open
-  "A `[`, or the `![` of an image: `len` bytes."
-  [^Inline in ^long len]
-  (let [at (.pos in)]
-    (let [from (.from in)]
-      (when (> at from)
-        (.push-node in k-text from at)))
-    (let [node (.push-node in k-text at (+ at len))
-          ^Stacks s (.stack in)]
-      (set! (.apart in) 1)
-      (set! (.pos in) (+ at len))
-      (set! (.from in) (+ at len))
-      (let [at2 (.bracket-count s)
-            image (if (= len 2) 1 0)]
-        (when (>= (inc at2) (quot (alength (.brackets-array s)) b-size))
-          (set! (.brackets s) (Arrays/copyOf (.brackets-array s)
-                                             (* b-size (max stack-room (* 2 (inc at2)))))))
-        (let [^longs brackets (.brackets-array s)
-              base (* at2 b-size)]
-          (when (pos? at2)
-            (aset brackets (+ (* (dec at2) b-size) b-followed) 1))
-          (aset brackets base node)
-          (aset brackets (+ base b-image) image)
-          (aset brackets (+ base b-delim) (if (zero? (.delim-count s)) no (dec (.delim-count s))))
-          (aset brackets (+ base b-at) (+ at len))
-          (aset brackets (+ base b-followed) 0)
-          (set! (.bracket-count s) (inc at2))
-          (set! (.live s) (+ (.live s) (if (zero? image) 1 0))))))))
+
 
 (defn- spend
   "Every `[` on the stack is spent: a link's text holds no other link."
   [^Stacks s]
   (.spend-all s))
 
-(defn- inline-link
-  "`(destination \"title\")` from `at`, its `(`: the two, and where it ends."
-  [^Inline in ^long at]
-  (let [^bytes text (.source in)
-        n (alength text)
-        spaced0 (link/spnl text (inc at) n)
-        d (link/destination text spaced0 n)]
-    (when (>= d 0)
-      (let [angle (unsigned-bit-shift-right d 32)
-            dest-end (- (bit-and 0xffffffff d) 1)
-            dest-start (+ spaced0 angle)
-            dest-after (+ dest-end angle)
-            spaced (link/spnl text dest-after n)
-            t (if (> spaced dest-after) (or (link/title text spaced n) -1) -1)
-            end (link/spnl text (if (>= t 0) (inc t) spaced) n)]
-        (when (== 41 (scan/byte-of text end))
-          [(decoded in dest-start dest-end)
-           (when (>= t 0) (decoded in (inc spaced) t))
-           (inc end)])))))
 
-(defn- named
-  "The definition a `]` at `start` names: by the label after it, else by the
-  bracket's text."
-  [^Inline in ^long opener ^long start]
-  (when-not (refs/none? (.definitions in))
-    (let [^bytes text (.source in)
-          ^longs brackets (.brackets-array (.stack in))
-          label (link/label-end text (inc start))
-          key (cond
-                (and label (> (- label start) 3))
-                (String. ^bytes (Arrays/copyOfRange text (+ start 2) (dec label)))
 
-                (or (nil? label) (<= (- label start) 3))
-                (when (zero? (br brackets opener b-followed))
-                  (String. ^bytes (Arrays/copyOfRange text (br brackets opener b-at) start)))
-                :else nil)
-          definition (when key (refs/get-def (.definitions in) key))]
-      (when definition
-        [(:dest definition) (:title definition) (or label (inc start))]))))
+
 
 (defn- link-node
   "A link whose text is its address: `text-s` to `text-e` is shown, `dest-s` to
@@ -611,84 +837,10 @@
     (.push (.document in) node k-text (tree/pack-span text-s text-e))
     (moved in end)))
 
-(def ^:private b-scheme-sep (.getBytes "://"))
-(def ^:private b-https (.getBytes "https"))
-(def ^:private b-http (.getBytes "http"))
-(def ^:private b-ftp (.getBytes "ftp"))
-(def ^:private b-lt (.getBytes "&lt;"))
-(def ^:private b-www (.getBytes "www."))
 
-(defn- starts-scheme?
-  "Whether `text` from `area` on holds `separator` then `scheme`, with `from` in it."
-  [^bytes text ^long here ^bytes scheme]
-  (let [len (alength scheme)]
-    (and (>= here len)
-         (scan/starts-with? text here b-scheme-sep)
-         (scan/starts-with? text (- here len) scheme))))
 
-(defn- bare
-  "A bare address, as GitHub links one, outside any link's own text: `http://`,
-  `https://` or `ftp://` after anything but a letter or a `<`, or `www.` after a
-  break in the text."
-  [^Inline in]
-  (let [here (.pos in)
-        ^bytes text (.source in)
-        c (aget text here)
-        scheme (if (== c 119)
-                 0
-                 (cond
-                   (and (>= here 5)
-                        (== 104 (aget text (- here 5)))
-                        (== 116 (aget text (- here 4)))
-                        (== 116 (aget text (- here 3)))
-                        (== 112 (aget text (- here 2)))
-                        (== 115 (aget text (dec here)))) 5
-                   (and (>= here 4)
-                        (== 104 (aget text (- here 4)))
-                        (== 116 (aget text (- here 3)))
-                        (== 116 (aget text (- here 2)))
-                        (== 112 (aget text (dec here)))) 4
-                   (and (>= here 3)
-                        (== 102 (aget text (- here 3)))
-                        (== 116 (aget text (- here 2)))
-                        (== 112 (aget text (dec here)))) 3
-                   :else 0))]
-    (if (and (zero? scheme) (not= c 119))
-      (set! (.pos in) (inc here))
-      (let [at (- here scheme)
-            last (if (pos? at) (bit-and 0xff (aget text (dec at))) 32)
-            [prefix starts] (if (pos? scheme)
-                              (let [angle (or (== last 60)
-                                              (and (>= at 4)
-                                                   (== 38 (aget text (- at 4)))
-                                                   (== 108 (aget text (- at 3)))
-                                                   (== 116 (aget text (- at 2)))
-                                                   (== 59 (aget text (dec at)))))]
-                                [(+ scheme 3)
-                                 (and (not (scan/is-ascii-letter last)) (not angle))])
-                              (let [starts (or (scan/is-blank last)
-                                               (contains? #{42 95 126 40} last))]
-                                [4 starts]))
-            ^Stacks st (.stack in)
-            end (if (and starts (pos? (.live st)))
-                  at
-                  (if starts
-                    (scan/address-end text at prefix)
-                    at))]
-        (if (<= end (+ at prefix))
-          (set! (.pos in) (inc here))
-          (do (flush-text in at)
-              (moved in at)
-              (let [base (.base in)
-                    src-s (+ base at)
-                    src-e (+ base end)]
-                (if (zero? scheme)
-                  (let [address (String. ^bytes (Arrays/copyOfRange text at end))
-                        [ds de] (written in (fn [^jotdown.tree.Buffer out]
-                                              (.append-string out "http://")
-                                              (.append-string out address)))]
-                    (link-node in ds de src-s src-e end))
-                  (link-node in src-s src-e src-s src-e end)))))))))
+
+
 
 
 (defn- angle
@@ -834,7 +986,7 @@
               node (push in k-footnote-ref (+ (.pos in) 2) end)]
           (.set-num doc node number))
         (moved in (inc end)))
-    (open in 1)))
+    (.open in 1)))
 
 ;; ---- Generative Markdown in a line ---------------------------------------------
 
@@ -945,10 +1097,13 @@
   its own."
   [^Inline in parent ^long start ^long end]
   (let [^jotdown.tree.Document doc (.document in)
-        sub (Arrays/copyOfRange (.source in) start end)]
-    (.run (Inline. doc (.definitions in) (.footnotes in) (stacks) sub
+        sub (Arrays/copyOfRange (.source in) start end)
+        ^Stacks st (stacks)]
+    (.run (Inline. doc (.definitions in) (.footnotes in) st sub
                   (+ (.base in) start) (.edge in) parent (.stops in) (.widgets in)
-                  (.marks in) 0 0 runs-unread runs-unread Long/MAX_VALUE 0 0 (inc (.depth in)) -1))))
+                  (.marks in) 0 0 runs-unread runs-unread no-single-none 0 0 (inc (.depth in)) -1
+                  0 0 -1 -1
+                  (.delims-array st) 0 (.brackets-array st) 0 0 0))))
 
 (defn- find-span-end
   "Where the next `]{` is, from `at` on, or -2 when there is none."
@@ -1090,7 +1245,8 @@
 (deftype Walk [^jotdown.tree.Document doc definitions footnotes ^Stacks stacks
                ^long flags ^long marks ^longs table widgets
                ^jotdown.tree.Buffer old ^long edge
-               ^:unsynchronized-mutable ^long spare]
+               ^:unsynchronized-mutable ^long spare
+               ^:unsynchronized-mutable ^longs cells]
   Object
   (document [this] doc)
   (definitions [this] definitions)
@@ -1101,114 +1257,156 @@
   (old-buffer [this] old)
   (cut [this ^long start ^long end]
     (let [^bytes source (.source-bytes doc)
-          edge0 (alength source)]
+          ^long edge0 (alength source)]
       (if (< start edge0)
         (Arrays/copyOfRange source start (min end edge0))
-        (let [from (- start edge0)
-              to (max 0 (- end edge0))]
+        (let [^long from (- start edge0)
+              ^long to (max 0 (- end edge0))]
           (if (<= from to)
             (.slice old from to)
             (byte-array 0))))))
   (inlines [this ^long parent ^long start ^long end]
     (let [^jotdown.tree.Document d doc
           ^bytes source (.source-bytes d)
-          src-len (alength source)]
+          ^long src-len (alength source)]
       (if (and (< start src-len) (<= end src-len))
-        (let [r (scan/trimmed source start end)
-              from (scan/lo r)
-              to (scan/hi r)
-              ^bytes trimmed (Arrays/copyOfRange source from to)]
-          (.text-in this parent trimmed from))
+        (let [^long r (scan/trimmed source start end)
+              ^long from (scan/lo r)
+              ^long to (scan/hi r)]
+          (if (< from to)
+            (let [^long first (scan/stop-until source from to table)]
+              (if (< first 0)
+                (.push d parent k-text (+ from (* to 4294967296)))
+                (let [^bytes trimmed (Arrays/copyOfRange source from to)]
+                  (.text-in this parent trimmed (+ from (* (+ 1 (- first from)) 4294967296))))))
+            nil))
         (let [^bytes text (.cut this start end)
-              len (alength text)
-              r (scan/trimmed text 0 len)
-              from (scan/lo r)
-              to (scan/hi r)
+              ^long len (alength text)
+              ^long r (scan/trimmed text 0 len)
+              ^long from (scan/lo r)
+              ^long to (scan/hi r)
               ^bytes trimmed (if (and (zero? from) (== to len))
                                text
                                (Arrays/copyOfRange text from to))]
           (.text-in this parent trimmed (+ start from))))))
-  (text-in [this ^long parent ^bytes bytes ^long base]
+  (text-in [this ^long parent ^bytes bytes ^long base-first]
     (let [^jotdown.tree.Document d doc
           ^longs tbl table
-          first (scan/stop bytes 0 tbl)]
+          ^long base (rem base-first 4294967296)
+          ^long fhi (quot base-first 4294967296)
+          ^long first (if (pos? fhi) (dec fhi) (scan/stop bytes 0 tbl))]
       (if (< first 0)
         (when (pos? (alength bytes))
-          (let [s0 base
-                e0 (+ base (alength bytes))]
+          (let [^long s0 base
+                ^long e0 (+ base (alength bytes))]
             (.push d parent k-text (+ s0 (* e0 4294967296)))))
-        (do (.clear-brackets stacks)
-            (.run (Inline. d definitions footnotes stacks bytes base edge parent tbl widgets
-                           marks first 0 runs-unread runs-unread Long/MAX_VALUE 0 0 0 -1))))))
-  (paragraph [this ^long node ^long start ^long end made]
+        (let [^Inline in (Inline. d definitions footnotes stacks bytes base edge parent tbl widgets
+                                  marks first 0 runs-unread runs-unread no-single-none 0 0 0 -1
+                                  0 0 -1 -1
+                                  (.delims-array stacks) 0 (.brackets-array stacks) 0 0 0)]
+          (.run in)))))
+  (paragraph [this ^long node ^long span made]
     (let [^jotdown.tree.Document d doc
           ^longs ns (.nodes-array d)
-          at (* node 11)
-          parent (aget ns (+ at 6))
-          above (bit-and (aget ns (* parent 11)) 0xff)
-          flags0 flags]
+          ^long start (rem span 4294967296)
+          ^long end (quot span 4294967296)
+          ^long at (* node 11)
+          ^long parent (aget ns (+ at 6))
+          ^long above (bit-and (aget ns (* parent 11)) 0xff)
+          ^long flags0 flags]
       (if (not= -1 (aget ns (+ at 7)))
         (.inlines this node start end)
         (if (and (not (zero? (bit-and flags0 2))) (= above t-quote))
-          (let [^bytes text (.cut this start end)
-                taken (forms/marker d parent node text start made)]
+          (let [^bytes source (.source-bytes d)
+                ^long edge (alength source)
+                in-source (<= end edge)
+                ^bytes bytes (if in-source source (.bytes-array old))
+                ^long from (if in-source start (- start edge))
+                ^long len (- end start)
+                ^long taken (forms/marker d parent node bytes from len start made)]
             (when (not= tree/none (.parent d node))
               (.inlines this node (+ start taken) end)))
-          (let [start0 (if (and (not (zero? (bit-and flags0 1))) (= above t-item))
-                         (let [^bytes text (.cut this start end)]
-                           (if (and (>= (alength text) 4)
-                                    (== 91 (aget text 0)) (== 93 (aget text 2))
-                                    (scan/is-blank (aget text 3)))
-                             (let [task (cond (== 32 (aget text 1)) 1
-                                              (or (== 120 (aget text 1)) (== 88 (aget text 1))) 2
-                                              :else 0)]
-                               (if (pos? task)
-                                 (do (.set-kind d parent (tree/kind :item task))
-                                     (+ start 3))
-                                 start))
-                             start))
-                         start)]
+          (let [^long start0 (if (and (not (zero? (bit-and flags0 1))) (= above t-item))
+                               (let [^bytes source (.source-bytes d)
+                                     ^long edge (alength source)
+                                     in-source (<= end edge)
+                                     ^bytes buf (if in-source source (.bytes-array old))
+                                     ^long sh (if in-source 0 edge)
+                                     ^long len (- end start)]
+                                 (if (and (>= len 4)
+                                          (== 91 (aget buf (- start sh)))
+                                          (== 93 (aget buf (- (+ start 2) sh)))
+                                          (scan/is-blank (aget buf (- (+ start 3) sh))))
+                                   (let [^long c1 (bit-and (aget buf (- (inc start) sh)) 0xff)
+                                         ^long task (cond (== c1 32) 1
+                                                          (or (== c1 120) (== c1 88)) 2
+                                                          :else 0)]
+                                     (if (pos? task)
+                                       (do (.set-kind d parent (+ t-item (* task 256)))
+                                           (+ start 3))
+                                       start))
+                                   start))
+                               start)]
             (.inlines this node start0 end))))))
   (row [this ^long node ^long start ^long end]
     (let [^jotdown.tree.Document d doc
+          ^bytes source (.source-bytes d)
+          ^long edge (alength source)
+          in-source? (and (<= 0 start) (< start edge) (<= end edge))
+          ^bytes text (if in-source? source (.cut this start end))
+          ^long from (if in-source? start 0)
+          ^long to (if in-source? end (alength text))
+          ^long offset start
           ^longs ns0 (.nodes-array d)
-          at0 (* node 11)
-          table-id (aget ns0 (+ at0 6))
-          first (aget ns0 (+ (* table-id 11) 5))
-          columns (aget ns0 (+ (* table-id 11) 3))
-          ^bytes text (.cut this start end)
+          ^long at0 (* node 11)
+          ^long table-id (aget ns0 (+ at0 6))
+          ^long first (aget ns0 (+ (* table-id 11) 5))
+          ^long columns (aget ns0 (+ (* table-id 11) 3))
           aligns (.aligns-vector d)
-          n (alength text)
-          ^longs out (long-array (+ 2 (* 2 (inc (quot n 2)))))
-          cell-count (table/cells-into text 0 n out)
-          pushed (loop [i 0]
-                   (if (and (< i cell-count) (< i columns))
-                     (let [s0 (aget out (* 2 i))
-                           e0 (aget out (inc (* 2 i)))
-                           kept (+ t-cell (* (nth aligns (+ first i)) 256))]
-                       (.push d node kept (+ s0 (* e0 4294967296)))
-                       (recur (inc i)))
-                     i))
-          piped (>= (scan/find text 0 92) 0)]
-      (loop [cell (aget (.nodes-array d) (+ (* node 11) 9))]
+          ^long need (+ 2 (* 2 (inc (quot (- to from) 2))))
+          ^longs cells0 cells
+          ^longs out (if (and cells0 (>= (alength cells0) need))
+                       cells0
+                       (let [^longs grown (long-array need)]
+                         (set! cells grown)
+                         grown))
+          ^long cell-count (table/cells-into text from to out)
+          ^long pushed (loop [^long i 0]
+                         (if (and (< i cell-count) (< i columns))
+                           (let [^long s0 (aget out (* 2 i))
+                                 ^long e0 (aget out (inc (* 2 i)))
+                                 ^long kept (+ t-cell (* (nth aligns (+ first i)) 256))]
+                             (.push d node kept (+ (- s0 from) (* (- e0 from) 4294967296)))
+                             (recur (inc i)))
+                           i))
+          piped (if in-source?
+                  (>= (scan/find-until source from to 92) 0)
+                  (>= (scan/find text 0 92) 0))]
+      (loop [^long cell (aget (.nodes-array d) (+ (* node 11) 9))]
         (when (not= cell tree/none)
           (let [^longs ns (.nodes-array d)
-                at (* cell 11)
-                cell-start (aget ns (+ at 1))
-                cell-end (aget ns (+ at 2))
-                next-cell (aget ns (+ at 8))
-                cell-text (Arrays/copyOfRange text cell-start cell-end)]
+                ^long at (* cell 11)
+                ^long cell-start (aget ns (+ at 1))
+                ^long cell-end (aget ns (+ at 2))
+                ^long next-cell (aget ns (+ at 8))
+                ^long cs (+ from cell-start)
+                ^long ce (+ from cell-end)
+                ^long base (+ offset cell-start)]
             (aset ns (+ at 1) 0)
             (aset ns (+ at 2) 0)
-            (if (and piped (escaped-pipe? text cell-start cell-end))
-              (let [replaced (.getBytes (str/replace (String. ^bytes cell-text) "\\|" "|"))
-                    base (+ edge (.own-length d))]
-                (.room d)
+            (if (and piped (escaped-pipe? text cs ce))
+              (let [^bytes cell-text (Arrays/copyOfRange text cs ce)
+                    replaced (.getBytes (str/replace (String. ^bytes cell-text) "\\|" "|"))
+                    ^long own-base (+ edge (.own-length d))]
                 (.write-bytes d replaced 0 (alength replaced))
-                (.text-in this cell replaced base))
-              (.text-in this cell cell-text (+ start cell-start)))
+                (.text-in this cell replaced own-base))
+              (if (< (scan/stop-until text cs ce table) 0)
+                (when (< cs ce)
+                  (.push d cell k-text (+ base (* (+ base (- ce cs)) 4294967296))))
+                (let [^bytes cell-text (Arrays/copyOfRange text cs ce)]
+                  (.text-in this cell cell-text base))))
             (recur next-cell))))
-      (loop [column pushed]
+      (loop [^long column pushed]
         (when (and (< column columns) (pos? spare))
           (set! spare (dec spare))
           (.push d node (+ t-cell (* (nth aligns (+ first column)) 256)) 0)
@@ -1216,23 +1414,25 @@
       nil))
   (blocks-in [this ^long from ^long to made]
     (let [^jotdown.tree.Document d doc]
-      (loop [id from]
+      (loop [^long id from
+             ^longs ns (.nodes-array d)]
         (when (< id to)
-          (let [^longs ns (.nodes-array d)
-                at (* id 11)
-                tag (bit-and (aget ns at) 0xff)
-                parent (aget ns (+ at 6))]
-            (if (= tag t-footnote)
-              (recur (end-of d id))
-              (do (when (and (not= parent tree/none)
-                             (or (= tag t-paragraph) (= tag t-heading) (= tag t-row)))
-                    (let [start (aget ns (+ at 1))
-                          end (aget ns (+ at 2))]
-                      (cond
-                        (= tag t-paragraph) (.paragraph this id start end made)
-                        (= tag t-heading) (.inlines this id start end)
-                        :else (.row this id start end))))
-                  (recur (inc id))))))))))
+          (let [^long at (* id 11)
+                ^long tag (bit-and (aget ns at) 0xff)
+                ^long parent (aget ns (+ at 6))]
+            (cond
+              (= tag t-footnote) (recur (long (end-of d id)) ns)
+              (and (not= parent tree/none)
+                   (or (= tag t-paragraph) (= tag t-heading) (= tag t-row)))
+              (let [^long start (aget ns (+ at 1))
+                    ^long end (aget ns (+ at 2))]
+                (cond
+                  (= tag t-paragraph) (.paragraph this id (+ start (* end 4294967296)) made)
+                  (= tag t-heading) (.inlines this id start end)
+                  :else (.row this id start end))
+                (recur (inc id) (.nodes-array d)))
+              :else (recur (inc id) ns))))))))
+
 
 (defn read
   "Every block of `doc` read into its inlines, in the order the blocks were read:
@@ -1258,10 +1458,12 @@
                            :else marks-commonmark)
         ^longs table (scan/stop-tables (nth [:commonmark :github :math :widgets] marks))
         ^Walk walk (Walk. doc definitions footnotes stacks flags marks table (:widgets reads)
-                          old (+ (alength source) (.length old)) (alength source))]
-    ;; Room for the inlines: an estimate from the bytes of the blocks with inlines.
-    (let [total (tree/inline-bytes (.nodes-array doc) blocks t-paragraph t-heading t-row)]
-      (.reserve doc (inc (quot total tree/inline))))
+                          old (+ (alength source) (.length old)) (alength source) nil)]
+    ;; Room for the inlines: an estimate from the stops in the blocks' text.
+    (let [est (tree/inline-estimate (.nodes-array doc) blocks source table
+                                    (.bytes-array old) (.length old)
+                                    t-paragraph t-heading t-row)]
+      (.reserve doc est))
     (let [made (atom [])]
       (.blocks-in walk 0 blocks made)
       ;; A footnote read may refer to more: the list is walked as it grows.

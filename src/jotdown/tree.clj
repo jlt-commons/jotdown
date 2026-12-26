@@ -119,27 +119,52 @@
 
   (byte-at [this ^long at] (aget bytes at))
 
+  (bytes-array [this] bytes)
+
   (room-for [this ^long free]
     (when (> (+ len free) (alength bytes))
       (set! bytes (Arrays/copyOf bytes (max (+ len free) (* 2 (alength bytes))))))
     this)
 
   (append-byte [this ^long b]
-    (.room-for this 1)
-    (aset bytes len b)
-    (set! len (inc len))
+    (let [^long n len]
+      (if (>= n (alength ^bytes bytes))
+        (.room-for this 1))
+      (let [^bytes bs bytes]
+        (aset bs n b)
+        (set! len (inc n))))
     this)
 
   (append-bytes [this ^bytes from ^long start ^long end]
-    (let [n (- end start)]
-      (.room-for this n)
-      (System/arraycopy from start bytes len n)
-      (set! len (+ len n))
-      this))
+    (let [^long n (- end start)
+          ^long at len]
+      (if (> (+ at n) (alength ^bytes bytes))
+        (.room-for this n))
+      (let [^bytes bs bytes]
+        (System/arraycopy from start bs at n)
+        (set! len (+ at n))))
+    this)
 
   (append-string [this ^String text]
-    (let [from (.getBytes text)]
-      (.append-bytes this from 0 (alength from))))
+    (let [n (.length text)
+          ascii? (loop [i 0]
+                   (if (< i n)
+                     (if (< (int (.charAt text i)) 0x80)
+                       (recur (inc i))
+                       false)
+                     true))]
+      (if ascii?
+        (do (.room-for this n)
+            (let [bs bytes
+                  at len]
+              (loop [i 0]
+                (if (< i n)
+                  (do (aset bs (+ at i) (int (.charAt text i)))
+                      (recur (inc i)))
+                  (set! len (+ at n)))))
+            this)
+        (let [from (.getBytes text)]
+          (.append-bytes this from 0 (alength from))))))
 
   (append-from-within [this ^long start ^long end]
     (let [n (- end start)]
@@ -150,7 +175,9 @@
 
   (append-char [this ^long c]
     "The code point `c` in UTF-8."
-    (.room-for this 4)
+    (let [n len]
+      (when (> (+ n 4) (alength ^bytes bytes))
+        (.room-for this 4)))
     (let [n len]
       (cond
         (< c 0x80)
@@ -203,6 +230,74 @@
             (recur (inc id) total)))
         total))))
 
+(def ^:private estimate-weights
+  "Per-byte score for the inline node estimate, twice the nodes a byte's stop
+  tends to make; 5 marks, 6 colon, 7 bang, 8 w need the next byte."
+  (let [t (byte-array 256)]
+    (aset t 10 3)
+    (aset t 96 2)
+    (aset t 91 2)
+    (aset t 93 2)
+    (aset t 92 2)
+    (aset t 60 2)
+    (aset t 36 2)
+    (aset t 123 2)
+    (aset t 38 4)
+    (aset t 42 5)
+    (aset t 126 5)
+    (aset t 95 5)
+    (aset t 58 6)
+    (aset t 33 2)
+    t))
+
+(defn inline-estimate
+  "A cheap estimate of the nodes the inline pass will push for the inline blocks
+  under the root, from the stop bytes in their text: the spans count too. Only
+  the start of each block is scanned, scaled to its length."
+  ^long [^longs nodes ^long count ^bytes source ^longs table ^bytes own ^long own-len
+         ^long t-paragraph ^long t-heading ^long t-row]
+  (native ^:hold-gc [^longs nodes ^long count ^bytes source ^longs table ^bytes own ^long own-len
+                     ^long t-paragraph ^long t-heading ^long t-row ^bytes estimate-weights]
+    (let [edge (alength source)]
+      (loop [id 0 score 0]
+        (if (< id count)
+          (let [at (* id 11)
+                tag (bit-and (aget nodes at) 0xff)
+                parent (aget nodes (+ at 6))]
+            (if (and (not= parent -1)
+                     (or (== tag t-paragraph) (== tag t-heading) (== tag t-row)))
+              (let [s (aget nodes (+ at 1))
+                    e (aget nodes (+ at 2))
+                    src-span (and (<= 0 s) (<= s e) (<= e edge))
+                    own-span (and (not src-span)
+                                  (>= s edge) (<= e (+ edge own-len)))]
+                (if (or src-span own-span)
+                  (let [bs (if src-span source own)
+                        from (if src-span s (- s edge))
+                        to (if src-span e (- e edge))
+                        full (- to from)
+                        sample (min full 64)
+                        stop (+ from sample)
+                        sc (loop [i from
+                                  sc 0]
+                             (if (< i stop)
+                               (let [c (bit-and (aget bs i) 0xff)
+                                     w (bit-and (aget estimate-weights c) 0xff)]
+                                 (if (== w 5)
+                                   (if (and (< (inc i) stop)
+                                            (== (bit-and (aget bs (inc i)) 0xff) c))
+                                     (recur (inc i) sc)
+                                     (recur (inc i) (+ sc (if (== c 95) 1 5))))
+                                   (recur (inc i) (+ sc w))))
+                               sc))
+                        weighted (if (> full sample)
+                                   (quot (* sc full) sample)
+                                   sc)]
+                    (recur (inc id) (+ score 2 weighted)))
+                  (recur (inc id) (+ score 2))))
+              (recur (inc id) score)))
+          (quot (+ score 65) 2))))))
+
 (defn pack-span
   "Two document addresses, `start` and `end`, packed into one long for a method
   that takes no more than four arguments: the fast arity of a method call."
@@ -241,9 +336,6 @@
       (aset nodes at kept)
       (aset nodes (+ at 1) start)
       (aset nodes (+ at 2) end)
-      (aset nodes (+ at 3) 0)
-      (aset nodes (+ at 4) 0)
-      (aset nodes (+ at 5) 0)
       (aset nodes (+ at 6) -1)
       (aset nodes (+ at 7) -1)
       (aset nodes (+ at 8) -1)
@@ -261,9 +353,6 @@
       (aset nodes at kept)
       (aset nodes (+ at 1) start)
       (aset nodes (+ at 2) end)
-      (aset nodes (+ at 3) 0)
-      (aset nodes (+ at 4) 0)
-      (aset nodes (+ at 5) 0)
       (aset nodes (+ at 6) parent)
       (aset nodes (+ at 7) last)
       (aset nodes (+ at 8) -1)
@@ -623,7 +712,7 @@
   (reserve [this ^long free]
     (let [^longs ns nodes ^long c count]
       (when (> (+ c free) (quot (alength ns) stride))
-        (.grow-to this (max (+ c free) (* 2 (quot (alength ns) stride)) 32))))
+        (.grow-to this (max (+ c free) 32))))
     this)
 
   (make [this ^long kept ^long start ^long end]

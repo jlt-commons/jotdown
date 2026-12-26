@@ -1,7 +1,8 @@
 (ns jotdown.bench
   "The parse benchmark: each text read whole, once, the median of `rounds`
   rounds; and the corpus hashes, to check the generator against flowdown's."
-  (:import [jotdown.blocks Blocks])
+  (:import [jotdown.blocks Blocks]
+           [jotdown.inline Inline Walk])
   (:require [clojure.string :as str]
             [jotdown.core :as fd]
             [jotdown.corpus :as corpus]
@@ -84,9 +85,137 @@
     ((resolve 'jolt.profile/stop-sampling!))
     (report {:limit 30})))
 
+(defn unit-cases []
+  [["plain" (apply str (repeat 2000 "hello world "))]
+   ["strong" (apply str (repeat 1000 "**bold** "))]
+   ["em" (apply str (repeat 1000 "*em* "))]
+   ["strike" (apply str (repeat 1000 "~~strike~~ "))]
+   ["underscore" (apply str (repeat 1000 "snake_case "))]
+   ["code" (apply str (repeat 1000 "`ident` "))]
+   ["link" (apply str (repeat 500 "[word](https://example.com/docs/word?v=2) "))]
+   ["bare" (apply str (repeat 500 "https://example.com/word "))]
+   ["entity" (apply str (repeat 1000 "word &amp; word "))]
+   ["brackets" (apply str (repeat 1000 "[text] more "))]])
+
 (defn -main [& args]
   (case (first args)
+    "parts" (let [plain (apply str (repeat 2000 "hello world "))
+                  text (corpus/reply 13 65536 true)
+                  reads {:gfm true :forms true :math true :widgets nil}
+                  t (fn [label ^long n f]
+                      (f) (f)
+                      (let [t0 (System/nanoTime)]
+                        (dotimes [_ n] (f))
+                        (println (format "%-28s %8.2f us/op" label
+                                         (/ (- (System/nanoTime) t0) (* n 1000.0))))))]
+              (t "getBytes plain" 2000 #(.getBytes plain))
+              (t "long-array 34144" 2000 #(long-array 34144))
+              (t "tree/document plain" 2000 #(jotdown.tree/document plain))
+              (t "blocks/read plain" 2000 #(jotdown.blocks/read (jotdown.tree/document plain) reads))
+              (t "parse plain" 2000 #(fd/parse plain))
+              (t "parse reply" 300 #(fd/parse text)))
+    "caps" (doseq [[name what text] (corpus/texts)]
+             (let [^jotdown.tree.Document d (fd/parse text)]
+               (println (format "%-12s bytes=%7d nodes=%6d capacity=%6d reserve=%6d%%"
+                                name (alength (.getBytes ^String text)) (.node-count d)
+                                (.capacity d) (quot (* 100 (.capacity d)) (max 1 (.node-count d)))))))
+    "walktest" (let [^jotdown.tree.Document doc (jotdown.tree/document "x")
+                     ^bytes markup (.getBytes "**b**")
+                     ^bytes plain (.getBytes "abc")
+                     stacks (jotdown.inline/stacks)
+                     tbl (scan/stop-tables :math)
+                     old (.own-buffer doc)
+                     make-walk (fn [] (Walk. doc (atom {}) (atom {}) stacks 7 2 tbl nil old 1 0))
+                     which (or (second args) "markup")
+                     n (java.lang.Long/parseLong (or (nth args 2) "100000"))
+                     _ (.reserve-exact doc (* 10 n))]
+                 (if (= (nth args 3 nil) "fold")
+                   (let [prof (require 'jolt.profile)
+                         sample! (resolve 'jolt.profile/sample!)
+                         stop! (resolve 'jolt.profile/stop-sampling!)
+                         wf (resolve 'jolt.profile/write-folded)]
+                     (sample! {:interval-ms 1})
+                     (dotimes [_ n]
+                       (.text-in (make-walk) 0 (if (= which "markup") markup plain) 0))
+                     (stop!)
+                     (wf "/tmp/walk.folded"))
+                   (dotimes [_ n]
+                     (.text-in (make-walk) 0 (if (= which "markup") markup plain) 0)))
+                 (println "count" (.node-count doc)))
+    "ctorloop" (let [^jotdown.tree.Document doc (jotdown.tree/document "x")
+                      bs (.source-bytes doc)
+                      at (atom nil)
+                      stacks (jotdown.inline/stacks)
+                      tbl (scan/stop-tables :math)]
+                  (dotimes [_ 30000000]
+                    (Inline. doc at at stacks bs 0 0 0 tbl nil 2
+                             0 0 0 0 4294967296 0 0 0 0
+                             0 0 -1 -1)))
+    "micro2" (let [t (fn [label ^long n f]
+                       (f) (f)
+                       (let [t0 (System/nanoTime)]
+                         (dotimes [_ n] (f))
+                         (println (format "%-28s %8.2f ns/op" label
+                                          (/ (double (- (System/nanoTime) t0)) n)))))
+                   ^jotdown.tree.Document doc (jotdown.tree/document "hello world")
+                   _ (.reserve-exact doc 2000000)
+                   ns (.nodes-array doc)
+                   ks (jotdown.tree/kind :text 0)]
+               (t "arena-push" 1000000 #(jotdown.tree/arena-push ns 0 0 ks 0 1))
+               (t "document push hint" 1000000 #(.push doc 0 ks 4294967296))
+               (t "document make" 1000000 #(.make doc ks 0 1))
+               (t "vector 2" 1000000 #(vector 1 2))
+               (t "vector literal" 1000000 #(do [1 2] 1))
+               (t "let destructure" 1000000 #(let [[a b] [1 2]] (+ a b)))
+               (t "first second" 1000000 #(let [v [1 2]] (+ (first v) (second v))))
+               (t "aget +" 1000000 #(aget ns 3))
+               (let [^longs arr (long-array 64)]
+                 (t "aset long" 1000000 #(aset arr 0 7))
+                 (t "aget long" 1000000 #(aget arr 0)))
+               (let [^jotdown.tree.Document doc (jotdown.tree/document "x")
+                     bs (.source-bytes doc)
+                     at (atom nil)
+                     stacks (jotdown.inline/stacks)
+                     marks 2
+                     tbl (scan/stop-tables :math)
+                     ctor (fn []
+                            (Inline. doc at at stacks bs 0 0 0 tbl nil marks
+                                     0 0 0 0 4294967296 0 0 0 0
+                                     0 0 -1 -1))]
+                 (t "Inline ctor 24 fields" 100000 ctor))
+               (let [^bytes big (apply byte-array (repeat 65536 (byte 97)))
+                     table (scan/stop-tables :math)]
+                 (t "scan/stop 64k" 1000 #(scan/stop big 0 table))
+                 (t "long-array 65536" 1000 #(long-array 65536)))
+               (let [^bytes bs (.getBytes "https://example.com/word ")
+                     table (scan/stop-tables :math)]
+                 (t "scan/stop url" 1000000 #(scan/stop bs 0 table))
+                 (t "address-end url" 1000000 #(scan/address-end bs 0 8))
+                 (t "classify-delims **" 1000000 #(scan/classify-delims bs 7 42))
+                 (t "byte-array 24" 1000000 #(byte-array 24))))
+    "folded" (let [text (or (corpus/text-by-name (second args)) (throw (ex-info "no text" {})))
+                   out (or (nth args 2) "/tmp/jotdown.folded")
+                   prof (require 'jolt.profile)
+                   sample! (resolve 'jolt.profile/sample!)
+                   stop! (resolve 'jolt.profile/stop-sampling!)
+                   write-folded (resolve 'jolt.profile/write-folded)]
+               (sample! {:interval-ms 1})
+               (dotimes [_ 300] (fd/parse text))
+               (stop!)
+               (write-folded out)
+               (println out))
     "profile" (profile-corpus (or (second args) "reply, 64 KB"))
+    "profileone" (let [label (second args)
+                       runs (java.lang.Long/parseLong (or (nth args 2) "1000"))
+                       text (some (fn [[l t]] (when (= l label) t)) (unit-cases))
+                       prof (require 'jolt.profile)
+                       sample! (resolve 'jolt.profile/sample!)
+                       stop! (resolve 'jolt.profile/stop-sampling!)
+                       report (resolve 'jolt.profile/sample-report)]
+                   (sample! {:interval-ms 1})
+                   (dotimes [_ runs] (fd/parse text))
+                   (stop!)
+                   (report {:limit 25}))
     "tinyops" (let [t (fn [label n f]
                        (let [s (f) s (f) t0 (System/nanoTime)]
                          (dotimes [_ 5] (f))
@@ -154,16 +283,7 @@
                  (dotimes [_ rounds] (fd/parse text))
                  (println (format "strong: %.3f ms avg" (/ (- (System/nanoTime) t0) (* rounds 1e6))))))
     "unit" (let [rounds (java.lang.Long/parseLong (or (second args) "20"))
-                 cases [["plain" (apply str (repeat 2000 "hello world "))]
-                        ["strong" (apply str (repeat 1000 "**bold** "))]
-                        ["em" (apply str (repeat 1000 "*em* "))]
-                        ["strike" (apply str (repeat 1000 "~~strike~~ "))]
-                        ["underscore" (apply str (repeat 1000 "snake_case "))]
-                        ["code" (apply str (repeat 1000 "`ident` "))]
-                        ["link" (apply str (repeat 500 "[word](https://example.com/docs/word?v=2) "))]
-                        ["bare" (apply str (repeat 500 "https://example.com/word "))]
-                        ["entity" (apply str (repeat 1000 "word &amp; word "))]
-                        ["brackets" (apply str (repeat 1000 "[text] more "))]]]
+                 cases (unit-cases)]
              (doseq [[label ^String text] cases]
                (dotimes [_ 3] (fd/parse text))
                (let [times (for [_ (range rounds)]

@@ -2,23 +2,16 @@
   "Character references (`&amp;`, `&#35;`, `&#x22;`) and backslash escapes,
   decoded.
 
-  The named references are a table of data (`resources/jotdown/entities.txt`,
+  The named references are a table of data,
   every name with its code points, as flowdown's crate reads it), searched as
   it is. The few a model writes are known without it."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            [jotdown.entities :refer [table]]
             [jotdown.scan :as scan]
             [jotdown.tree :as tree]
             [jolt.native :refer [native defnative]])
   (:import [java.util Arrays]))
-
-(def ^:private table
-  "Every named reference by its name: the code points it stands for."
-  (into {}
-        (map (fn [line]
-               (let [[name & points] (str/split line #" ")]
-                 [name (mapv #(Long/parseLong % 16) points)])))
-        (str/split-lines (slurp (io/resource "jotdown/entities.txt")))))
 
 (defn- push-point
   "The code point written to `out` as a character: the replacement character

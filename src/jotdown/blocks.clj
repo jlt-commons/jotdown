@@ -98,6 +98,64 @@
               (bit-or at (bit-shift-left col 32)))))
         (bit-or at (bit-shift-left col 32))))))
 
+(defn- fence-lines-scan
+  "Where the next line starting with `mark` (or ending without a line feed) is
+  from `start`, and how many lines came before it, packed line low, count high."
+  ^long [^bytes bs ^long start ^long mark]
+  (native ^:hold-gc [^bytes bs ^long start ^long mark]
+    (let [len (alength bs)]
+      (loop [ln start taken 0]
+        (if (< ln len)
+          (let [lim (min len (+ ln 3))
+                spaces (loop [i ln]
+                         (if (and (< i lim) (== 32 (aget bs i)))
+                           (recur (inc i))
+                           i))
+                lend (loop [j ln]
+                       (if (< j len)
+                         (let [c (aget bs j)]
+                           (if (or (== c 10) (== c 13))
+                             j
+                             (recur (inc j))))
+                         -1))]
+            (if (or (and (< spaces len) (== mark (aget bs spaces)))
+                    (< lend 0)
+                    (not= 10 (aget bs lend)))
+              (+ ln (* taken 4294967296))
+              (recur (inc lend) (inc taken))))
+          (+ ln (* taken 4294967296)))))))
+
+(defn- next-line
+  "The end of the line that starts at `start` and the start of the line after
+  it, packed end low, next high; `start` is past the text when there is none."
+  ^long [^bytes bs ^long start ^long len]
+  (native ^:hold-gc [^bytes bs ^long start ^long len]
+    (let [e (loop [i start]
+              (if (< i len)
+                (let [c (aget bs i)]
+                  (if (or (== c 10) (== c 13))
+                    i
+                    (recur (inc i))))
+                -1))]
+      (if (< e 0)
+        (+ len (* len 4294967296))
+        (let [crlf (and (<= (+ e 2) len)
+                        (== 13 (aget bs e))
+                        (== 10 (aget bs (inc e))))
+              nxt (min len (+ e 1 (if crlf 1 0)))]
+          (+ e (* nxt 4294967296)))))))
+
+(def ^:private html-comment-end (.getBytes "-->"))
+(def ^:private html-pi-end (.getBytes "?>"))
+(def ^:private html-decl-end (.getBytes ">"))
+(def ^:private html-cdata-end (.getBytes "]]>"))
+
+(defn- last-index-of
+  [^bytes text ^long byte ^long from]
+  (loop [i from]
+    (if (neg? i)
+      nil
+      (if (== byte (aget text i)) i (recur (dec i))))))
 ;; The pass's state.
 (deftype Blocks [^bytes source ^jotdown.tree.Document doc ^:unsynchronized-mutable ^longs info
                  defs-atom notes-atom ^long flags widgets
@@ -127,15 +185,15 @@
   (scanner [this] scan)
   (node [this ^long parent ^long kept ^long span]
     (let [^jotdown.tree.Document d doc
-          id (.node-count d)
+          ^long id (.node-count d)
           ^longs inf0 info
           ^longs inf (if (> (* (inc id) 8) (alength inf0))
-                       (let [grown (Arrays/copyOf inf0 (* 8 (max (* 2 (inc id)) (+ id 32))))]
+                       (let [^longs grown (Arrays/copyOf inf0 (* 8 (max (* 2 (inc id)) (+ id 32))))]
                          (set! info grown)
                          grown)
                        inf0)
-          at (* id 8)
-          line-number number]
+          ^long at (* id 8)
+          ^long line-number number]
       (aset inf at 1)
       (aset inf (+ at 1) 0)
       (aset inf (+ at 2) line-number)
@@ -147,133 +205,138 @@
       (.push d parent kept span)
       id))
   (find-next-nonspace [this ^bytes bytes]
-    (let [end0 end
-          offset0 offset
-          column0 column
-          r (scan-spaces bytes offset0 end0 column0)
-          next0 (bit-and r 0xffffffff)
-          column1 (unsigned-bit-shift-right r 32)]
-      (set! blank (if (>= next0 end0) 1 0))
-      (set! next next0)
-      (set! next-column column1)
-      (set! indent (- column1 column0))
-      nil))
+    (let [^long end0 end
+          ^long offset0 offset
+          ^long column0 column]
+      (if (or (>= offset0 end0)
+              (let [c (aget bytes offset0)]
+                (and (not= c 32) (not= c 9))))
+        (do (set! blank (if (>= offset0 end0) 1 0))
+            (set! next offset0)
+            (set! next-column column0)
+            (set! indent 0))
+        (let [^long r (scan-spaces bytes offset0 end0 column0)
+              ^long next0 (rem r 4294967296)
+              ^long column1 (quot r 4294967296)]
+          (set! blank (if (>= next0 end0) 1 0))
+          (set! next next0)
+          (set! next-column column1)
+          (set! indent (- column1 column0)))))
+    nil)
   (advance-next [this]
     (set! offset next)
     (set! column next-column)
     (set! partial-tab 0)
     nil)
   (advance [this ^long count columns]
-    (if columns
-      (loop [left count at offset col column partial 0]
-        (if (and (pos? left) (< at end))
-          (if (== 9 (aget source at))
-            (let [to-tab (- 4 (rem col 4))
-                  partial? (> to-tab left)
-                  step (min to-tab left)]
-              (recur (- left step)
-                     (if partial? at (inc at))
-                     (+ col step)
-                     (if partial? 1 0)))
-            (recur (dec left) (inc at) (inc col) 0))
-          (do (set! offset at)
-              (set! column col)
-              (set! partial-tab partial)
-              nil)))
-      (loop [left count at offset col column]
-        (if (and (pos? left) (< at end))
-          (if (== 9 (aget source at))
-            (recur (dec left) (inc at) (+ col (- 4 (rem col 4))))
-            (recur (dec left) (inc at) (inc col)))
-          (do (set! offset at)
-              (set! column col)
-              (set! partial-tab 0)
-              nil))))
-    nil)
+    (let [^bytes bs source
+          ^long lim end]
+      (if columns
+        (loop [^long left count ^long at offset ^long col column ^long partial 0]
+          (if (and (pos? left) (< at lim))
+            (if (== 9 (aget bs at))
+              (let [^long to-tab (- 4 (rem col 4))
+                    partial? (> to-tab left)
+                    ^long step (min to-tab left)]
+                (recur (- left step)
+                       (if partial? at (inc at))
+                       (+ col step)
+                       (if partial? 1 0)))
+              (recur (dec left) (inc at) (inc col) 0))
+            (do (set! offset at)
+                (set! column col)
+                (set! partial-tab partial)
+                nil)))
+        (loop [^long left count ^long at offset ^long col column]
+          (if (and (pos? left) (< at lim))
+            (if (== 9 (aget bs at))
+              (recur (dec left) (inc at) (+ col (- 4 (rem col 4))))
+              (recur (dec left) (inc at) (inc col)))
+            (do (set! offset at)
+                (set! column col)
+                (set! partial-tab 0)
+                nil))))
+      nil))
   (fenced-lines [this ^long start]
-    (let [tip0 tip
+    (let [^long tip0 tip
           ^longs inf info
           ^jotdown.tree.Document d doc
           ^bytes bs source
-          len (alength bs)]
+          ^long len (alength bs)]
       (if (or (not= (aget inf (+ (* tip0 8) info-tag)) data-fence)
               (not= 0 (aget inf (+ (* tip0 8) info-c)))
               (not= 0 (.parent d tip0))
               (and (= 1 (aget inf (+ (* tip0 8) info-filled)))
                    (not= (.span-end d tip0) start)))
         start
-        (let [mark (aget inf (+ (* tip0 8) info-a))
-              [line0 taken]
-              (loop [ln start taken 0]
-                (if (< ln len)
-                  (let [spaces (loop [i ln]
-                                 (if (and (< i (min len (+ ln 3))) (== 32 (aget bs i)))
-                                   (recur (inc i))
-                                   i))
-                        lend (scan/line-end bs ln)]
-                    (if (or (and (< spaces len) (== mark (aget bs spaces)))
-                            (< lend 0)
-                            (not= 10 (aget bs lend)))
-                      [ln taken]
-                      (recur (inc lend) (inc taken))))
-                  [ln taken]))]
+        (let [^long mark (aget inf (+ (* tip0 8) info-a))
+              ^long packed (fence-lines-scan bs start mark)
+              ^long line0 (rem packed 4294967296)
+              ^long taken (quot packed 4294967296)]
           (when (pos? taken)
-            (let [from (if (= 1 (aget inf (+ (* tip0 8) info-filled))) (.span-start d tip0) start)]
+            (let [^long from (if (= 1 (aget inf (+ (* tip0 8) info-filled))) (.span-start d tip0) start)]
               (.set-span d tip0 from line0)
               (aset inf (+ (* tip0 8) info-filled) 1)
               (set! number (+ number taken))))
           line0))))
   (angled [this ^long start]
     (let [^longs inf info
-          tip0 tip
-          kind (aget inf (+ (* tip0 8) info-a))]
+          ^long tip0 tip
+          ^long kind (aget inf (+ (* tip0 8) info-a))
+          ^bytes bs source
+          ^long len (alength bs)
+          ^long limit (min (+ start 4) len)]
       (or (and (= data-html (aget inf (+ (* tip0 8) info-tag))) (<= 1 kind 5))
-          (loop [i start]
-            (cond
-              (or (>= i (min (+ start 4) (alength source))) (not= 32 (aget source i)))
-              (== 60 (scan/byte-of source i))
-              :else (recur (inc i)))))))
+          (loop [^long i start]
+            (if (< i limit)
+              (if (== 32 (aget bs i))
+                (recur (inc i))
+                (== 60 (aget bs i)))
+              false)))))
   (close-unmatched [this]
-    (when (not= old-tip last-matched)
-      (let [^jotdown.tree.Document d doc
-            ^longs ns (.nodes-array d)]
-        (while (not= old-tip last-matched)
-          (let [parent (aget ns (+ (* old-tip 11) 6))]
-            (.finalize this old-tip (dec number))
-            (set! old-tip parent))))))
+    (let [^jotdown.tree.Document d doc
+          ^longs ns (.nodes-array d)
+          ^long old0 old-tip
+          ^long matched last-matched]
+      (loop [^long old old0]
+        (when (not= old matched)
+          (let [^long parent (aget ns (+ (* old 11) 6))]
+            (.finalize this old (dec number))
+            (set! old-tip parent)
+            (recur parent))))))
   (add-line [this]
     (let [^jotdown.tree.Document d doc
           ^bytes bs source
           ^longs inf info
-          tip0 tip
-          edge (alength bs)
-          pad (if (= 1 partial-tab)
-                (do (set! offset (inc offset))
-                    (- 4 (rem column 4)))
-                0)
-          start0 (min offset end)
-          end0 end
-          span-start (aget (.nodes-array d) (+ (* tip0 11) 1))
-          span-end (aget (.nodes-array d) (+ (* tip0 11) 2))
-          filled0 (aget inf (+ (* tip0 8) info-filled))
-          kind0 (bit-and (aget (.nodes-array d) (* tip0 11)) 0xff)
-          ending (cond
-                   (and (< end0 edge) (== 10 (aget bs end0))) 1
-                   (>= end0 edge) (if (or (= kind0 t-paragraph) (= kind0 t-html-block)) 0 nil)
-                   :else nil)
-          in-source (and ending
+          ^long tip0 tip
+          ^long edge (alength bs)
+          ^long pad (if (= 1 partial-tab)
+                      (do (set! offset (inc offset))
+                          (- 4 (rem column 4)))
+                      0)
+          ^long start0 (min offset end)
+          ^long end0 end
+          ^longs ns0 (.nodes-array d)
+          ^long span-start (aget ns0 (+ (* tip0 11) 1))
+          ^long span-end (aget ns0 (+ (* tip0 11) 2))
+          ^long filled0 (aget inf (+ (* tip0 8) info-filled))
+          ^long kind0 (bit-and (aget ns0 (* tip0 11)) 0xff)
+          ^long ending (cond
+                         (and (< end0 edge) (== 10 (aget bs end0))) 1
+                         (>= end0 edge) (if (or (= kind0 t-paragraph) (= kind0 t-html-block)) 0 -1)
+                         :else -1)
+          in-source (and (>= ending 0)
                          (zero? pad)
                          (or (zero? filled0)
                              (and (< span-start edge)
-                                  (joins this d inf tip0 span-end start0))))]
+                                  (.joins this tip0 span-end start0))))]
       (if in-source
-        (let [^longs ns (.nodes-array d)
-              at (* tip0 11)]
+        (let [^longs ns ns0
+              ^long at (* tip0 11)]
           (aset ns (+ at 1) (if (zero? filled0) start0 span-start))
           (aset ns (+ at 2) (+ end0 ending))
           (aset inf (+ (* tip0 8) info-filled) 1))
-        (do (own this tip0 d bs inf)
-            (.room d)
+        (do (.own this tip0)
             (dotimes [_ pad] (.write-char d 32))
             (.write-source d start0 end0)
             (.write-char d 10)
@@ -284,47 +347,47 @@
     (let [^jotdown.tree.Document d doc
           ^longs inf info
           ^longs ns (.nodes-array d)
-          at (* node-id 11)
-          above (aget ns (+ at 6))
-          kind (bit-and (aget ns at) 0xff)
-          last0 (aget ns (+ at 10))
-          data (aget inf (+ (* node-id 8) info-tag))]
+          ^long at (* node-id 11)
+          ^long above (aget ns (+ at 6))
+          ^long kind (bit-and (aget ns at) 0xff)
+          ^long last0 (aget ns (+ at 10))
+          ^long data (aget inf (+ (* node-id 8) info-tag))]
       (aset inf (* node-id 8) 0)
       (aset inf (+ (* node-id 8) info-end-line) line-number)
       (cond
         (= kind t-paragraph)
         (let [in-item (and (not= above tree/none)
                            (= t-item (bit-and (aget ns (* above 11)) 0xff)))
-              start0 (aget ns (+ at 1))
-              end0 (aget ns (+ at 2))
+              ^long start0 (aget ns (+ at 1))
+              ^long end0 (aget ns (+ at 2))
               ^bytes bs source
-              edge (alength bs)
+              ^long edge (alength bs)
               plain (and (< start0 end0)
-                         (let [c (if (< start0 edge)
-                                   (aget bs start0)
-                                   (.byte-at ^jotdown.tree.Buffer (.own-buffer d) (- start0 edge)))]
+                         (let [^long c (if (< start0 edge)
+                                         (aget bs start0)
+                                         (.byte-at ^jotdown.tree.Buffer (.own-buffer d) (- start0 edge)))]
                            (and (not= c 91)
                                 (not (or (== c 32) (== c 9) (== c 10)
                                          (== c 13) (== c 11) (== c 12))))))]
           (when (and (not plain)
-                     (not (definitions this node-id start0 end0))
+                     (not (.take-defs this node-id start0 end0))
                      (not in-item))
             (.unlink d node-id)))
 
         (= data data-indented)
-        (trim-code this node-id line-number)
+        (.trim-code this node-id line-number)
 
         (and (= data data-html) (<= 8 (aget inf (+ (* node-id 8) info-a)) 9))
         (aset ns at (if (= 8 (aget inf (+ (* node-id 8) info-a))) k-component k-logic))
 
         (= data data-fence)
-        (formula-block this node-id (aget inf (+ (* node-id 8) info-a)))
+        (.formula-block this node-id (aget inf (+ (* node-id 8) info-a)))
 
         (= kind t-list)
-        (let [payload (unsigned-bit-shift-right (aget ns at) 8)
-              tight? (tight this node-id)]
-          (aset ns at (+ (tree/kind-tags :list) (* (bit-or (bit-and 1 payload) (if tight? 2 0)) 256)))
-          (unlink-emptied this node-id)
+        (let [^long payload (quot (aget ns at) 256)
+              tight? (.tight this node-id)]
+          (aset ns at (+ t-list (* (bit-or (bit-and 1 payload) (if tight? 2 0)) 256)))
+          (.unlink-emptied this node-id)
           (when (not= last0 tree/none)
             (aset inf (+ (* node-id 8) info-end-line)
                   (aget inf (+ (* last0 8) info-end-line)))))
@@ -338,34 +401,64 @@
       nil))
   (lines [this]
     (let [^bytes bs source
-          len (alength bs)]
-      (loop [start 0]
+          ^jotdown.tree.Document d doc
+          ^long len (alength bs)]
+      (loop [^long start 0]
         (when (< start len)
-          (if (.angled this start)
-            (let [r (scan/line-end-and bs start 62)
-                  end0 (scan/lo r)
-                  first (scan/hi r)]
-              (set! angle (if (< first 0) angle-none angle-at))
-              (set! angle-at (max first 0))
-              (.line-end this start (if (< end0 0) len end0)))
-            (do (set! angle angle-unknown)
-                (.line-end this start (let [end0 (scan/line-end bs start)]
-                                         (if (< end0 0) len end0)))))
-          (let [end0 end
-                crlf (and (<= (+ end0 2) len) (== 13 (aget bs end0)) (== 10 (aget bs (inc end0))))
-                start (min len (+ end0 1 (if crlf 1 0)))]
-            (recur (.fenced-lines this start)))))
+          (let [^longs inf info
+                ^long tip0 tip
+                ^long kind (aget inf (+ (* tip0 8) info-a))
+                ^long limit (min (+ start 4) len)
+                angled? (or (and (= data-html (aget inf (+ (* tip0 8) info-tag))) (<= 1 kind 5))
+                            (loop [^long i start]
+                              (if (< i limit)
+                                (if (== 32 (aget bs i))
+                                  (recur (inc i))
+                                  (== 60 (aget bs i)))
+                                false)))]
+            (let [^long start1
+                  (if angled?
+                    (let [^long r (scan/line-end-and bs start 62)
+                          ^long end0 (dec (rem r 4294967296))
+                          ^long first (dec (quot r 4294967296))]
+                      (set! angle (if (< first 0) angle-none angle-at))
+                      (set! angle-at (max first 0))
+                      (.line-end this start (if (< end0 0) len end0))
+                      (let [^long cur end
+                            crlf (and (<= (+ cur 2) len)
+                                      (== 13 (aget bs cur)) (== 10 (aget bs (inc cur))))]
+                        (min len (+ cur 1 (if crlf 1 0)))))
+                    (let [^long packed (next-line bs start len)
+                          ^long end0 (rem packed 4294967296)
+                          ^long nxt (quot packed 4294967296)]
+                      (set! angle angle-unknown)
+                      (.line-end this start end0)
+                      (if (== (long end) end0)
+                        nxt
+                        (let [^long cur end
+                              crlf (and (<= (+ cur 2) len)
+                                        (== 13 (aget bs cur)) (== 10 (aget bs (inc cur))))]
+                          (min len (+ cur 1 (if crlf 1 0)))))))
+                  ^longs inf2 info
+                  ^long tip1 tip]
+              (if (and (= data-fence (aget inf2 (+ (* tip1 8) info-tag)))
+                       (zero? (aget inf2 (+ (* tip1 8) info-c)))
+                       (zero? (.parent d tip1))
+                       (or (zero? (aget inf2 (+ (* tip1 8) info-filled)))
+                           (= (.span-end d tip1) start1)))
+                (recur (.fenced-lines this start1))
+                (recur start1))))))
       (while (not= 0 tip)
         (.finalize this tip number))
       (.finalize this 0 number))
     nil)
   (add [this ^long kept]
     (let [^jotdown.tree.Document d doc
-          kept-tag (bit-and 0xff kept)]
+          ^long kept-tag (bit-and 0xff kept)]
       (loop []
         (let [^longs ns (.nodes-array d)
-              tip0 tip
-              tip-kind (bit-and (aget ns (* tip0 11)) 0xff)
+              ^long tip0 tip
+              ^long tip-kind (bit-and (aget ns (* tip0 11)) 0xff)
               holds (or (= tip-kind t-document)
                         (= tip-kind t-quote)
                         (= tip-kind t-item)
@@ -380,23 +473,28 @@
     (let [^jotdown.tree.Document d doc
           ^bytes bs source
           ^longs inf0 info
-          ^longs ns (.nodes-array d)]
-      (if (and (not= old-tip last-matched) (== 0 blank)
-               (= t-paragraph (bit-and (aget ns (* tip 11)) 0xff)))
+          ^longs ns (.nodes-array d)
+          ^long tip0 tip
+          ^long old0 old-tip
+          ^long matched last-matched
+          ^long container0 container]
+      (if (and (not= old0 matched) (== 0 blank)
+               (= t-paragraph (bit-and (aget ns (* tip0 11)) 0xff)))
         (.add-line this)
         (do (.close-unmatched this)
-            (let [kind (bit-and (aget ns (* container 11)) 0xff)]
+            (let [^long kind (bit-and (aget ns (* container0 11)) 0xff)]
               (if (or (= kind t-code-block) (= kind t-html-block) (= kind t-paragraph))
-                (let [opened (== (aget inf0 (+ (* container 8) info-start-line)) number)
-                      data (aget inf0 (+ (* container 8) info-tag))]
+                (let [^long c8 (* container0 8)
+                      opened (== (aget inf0 (+ c8 info-start-line)) (long number))
+                      ^long data (aget inf0 (+ c8 info-tag))]
                   (when-not (and (= data data-fence) opened)
                     (.add-line this)
                     (when (and (= data data-html)
-                               (ends? this (aget inf0 (+ (* container 8) info-a))))
-                      (.finalize this container number))))
+                               (.ends? this (aget inf0 (+ c8 info-a))))
+                      (.finalize this container0 number))))
                 (when (and (< offset end) (== 0 blank))
                   (if (= kind t-table)
-                    (let [row (.node this container k-row (tree/pack-span offset end))]
+                    (let [^long row (.node this container0 k-row (+ offset (* (long end) 4294967296)))]
                       (aset ^longs (.info-array this) (+ (* row 8) info-open) 0))
                     (do (.add this k-paragraph)
                         (.advance-next this)
@@ -404,66 +502,67 @@
       nil))
   (item [this ^long container]
     (let [^bytes bytes source
-          end0 end
-          rs next
-          first0 (aget bytes rs)
+          ^long end0 end
+          ^long rs next
+          ^long first0 (aget bytes rs)
           bullet? (or (== first0 42) (== first0 43) (== first0 45))
-          digits (if bullet? rs
-                   (loop [i rs]
-                     (if (and (< i end0) (scan/is-ascii-digit (aget bytes i)))
-                       (recur (inc i))
-                       i)))
-          n (if bullet? 1 (- digits rs))
-          delimiter (if bullet? 0 (byte-at bytes end0 digits))
+          ^long digits (if bullet? rs
+                          (loop [^long i rs]
+                            (if (and (< i end0) (scan/is-ascii-digit (aget bytes i)))
+                              (recur (inc i))
+                              i)))
+          ^long n (if bullet? 1 (- digits rs))
+          ^long delimiter (if bullet? 0 (byte-at bytes end0 digits))
           valid? (or bullet?
                      (and (pos? n) (<= n 9)
                           (or (== delimiter 46) (== delimiter 41))))
-          len (if bullet? 1 (inc n))
-          bullet (if bullet? first0 0)
-          number (if bullet?
-                   0
-                   (loop [i rs num 0]
-                     (if (< i digits)
-                       (recur (inc i) (+ (* num 10) (- (aget bytes i) 48)))
-                       num)))]
+          ^long len (if bullet? 1 (inc n))
+          ^long bullet (if bullet? first0 0)
+          ^long list-number (if bullet?
+                              0
+                              (loop [^long i rs ^long num 0]
+                                (if (< i digits)
+                                  (recur (inc i) (+ (* num 10) (- (aget bytes i) 48)))
+                                  num)))]
       (if (or (not valid?)
               (and (< (+ rs len) end0)
                    (not (scan/is-space (aget bytes (+ rs len))))))
         :none
         (let [empty (rest-is-blank bytes (+ rs len) end0)]
           (if (and (= t-paragraph (bit-and (aget (.nodes-array doc) (* container 11)) 0xff))
-                   (or empty (and (not= 0 delimiter) (not= 1 number))))
+                   (or empty (and (not= 0 delimiter) (not= 1 list-number))))
             :none
-            (let [marker-offset indent]
+            (let [^long marker-offset indent]
               (.advance-next this)
               (.advance this len true)
-              (let [column0 column
-                    offset0 offset]
-                (while (and (< (- column column0) 5) (scan/is-space (byte-at bytes end0 offset)))
+              (let [^long column0 column
+                    ^long offset0 offset]
+                (while (and (< (- column column0) 5)
+                            (scan/is-space (byte-at bytes end0 offset)))
                   (.advance this 1 true))
-                (let [spaces (- column column0)
-                      padding (if (and (<= 1 spaces 4) (< offset end0))
-                                (+ len spaces)
-                                (do (set! column column0)
-                                    (set! offset offset0)
-                                    (set! partial-tab 0)
-                                    (when (scan/is-space (byte-at bytes end0 offset))
-                                      (.advance this 1 true))
-                                    (inc len)))]
+                (let [^long spaces (- column column0)
+                      ^long padding (if (and (<= 1 spaces 4) (< offset end0))
+                                      (+ len spaces)
+                                      (do (set! column column0)
+                                          (set! offset offset0)
+                                          (set! partial-tab 0)
+                                          (when (scan/is-space (byte-at bytes end0 offset))
+                                            (.advance this 1 true))
+                                          (inc len)))]
                   (.close-unmatched this)
                   (let [^longs inf info
-                        tip0 tip
+                        ^long tip0 tip
                         same (and (= data-list (aget inf (+ (* tip0 8) info-tag)))
                                   (== bullet (aget inf (+ (* tip0 8) info-a)))
                                   (== delimiter (aget inf (+ (* tip0 8) info-b))))]
                     (when-not same
-                      (let [list (.add this (tree/kind :list (bit-or (if (not= 0 delimiter) 1 0) 2)))
+                      (let [^long list (.add this (+ k-list (* (bit-or (if (zero? delimiter) 0 1) 2) 256)))
                             ^longs inf (.info-array this)]
                         (aset inf (+ (* list 8) info-tag) data-list)
                         (aset inf (+ (* list 8) info-a) bullet)
                         (aset inf (+ (* list 8) info-b) delimiter)
-                        (.set-num doc list number)))
-                    (let [item0 (.add this k-item)
+                        (.set-num doc list list-number)))
+                    (let [^long item0 (.add this k-item)
                           ^longs inf (.info-array this)]
                       (aset inf (+ (* item0 8) info-tag) data-item)
                       (aset inf (+ (* item0 8) info-a) (+ marker-offset padding)))
@@ -471,63 +570,66 @@
   (start [this ^long container]
     (let [^bytes bs source
           ^jotdown.tree.Document d doc
-          end0 end
-          flags0 flags
-          next0 next
-          first (byte-at bs end0 next0)
+          ^long end0 end
+          ^long flags0 flags
+          ^long next0 next
+          ^long first (if (< next0 end0) (aget bs next0) 0)
           ^longs ns (.nodes-array d)
           paragraph (= t-paragraph (bit-and (aget ns (* container 11)) 0xff))]
-      (if (>= indent 4)
-        (if (= t-paragraph (bit-and (aget ns (* tip 11)) 0xff))
+      (if (>= (long indent) 4)
+        (if (= t-paragraph (bit-and (aget ns (* (long tip) 11)) 0xff))
           :none
           (do (.advance this 4 true)
               (.close-unmatched this)
-              (let [node (.add this k-code-block)
+              (let [^long node (.add this k-code-block)
                     ^longs inf (.info-array this)]
                 (aset inf (+ (* node 8) info-tag) data-indented))
               :leaf))
-        (case first
-          62 (do (.advance-next this)
-                 (.advance this 1 false)
-                 (when (scan/is-space (byte-at bs end0 offset))
-                   (.advance this 1 true))
-                 (.close-unmatched this)
-                 (.add this k-quote)
-                 :container)
-          35 (heading this)
-          (96 126) (fence this)
-          36 (if (not (zero? (bit-and flags0 4))) (fence this) :none)
-          92 (if (and (not (zero? (bit-and flags0 4))) (== 91 (byte-at bs end0 (inc next0))))
-               (display this)
-               :none)
-          91 (if (not (zero? (bit-and flags0 1))) (footnote this) :none)
-          60 (html this container)
-          123 (if widgets (logic-line this) :none)
-          61 (if paragraph (setext this container) :none)
-          45 (let [tried (table this container)]
-               (if (= :none tried)
-                 (let [tried (setext this container)]
-                   (if (= :none tried)
-                     (let [tried (rule this)]
-                       (if (= :none tried) (.item this container) tried))
-                     tried))
-                 tried))
-          42 (let [tried (rule this)]
-               (if (= :none tried) (.item this container) tried))
-          95 (rule this)
-          (43 48 49 50 51 52 53 54 55 56 57) (.item this container)
-          (124 58) (table this container)
-          :none))))
+        (cond
+          (or (<= 65 first 90) (<= 97 first 122)) :none
+          (== first 62) (do (.advance-next this)
+                            (.advance this 1 false)
+                            (when (scan/is-space (if (< (long offset) end0) (aget bs (long offset)) 0))
+                              (.advance this 1 true))
+                            (.close-unmatched this)
+                            (.add this k-quote)
+                            :container)
+          (== first 35) (.heading this)
+          (or (== first 96) (== first 126)) (.fence this)
+          (== first 36) (if (not (zero? (bit-and flags0 4))) (.fence this) :none)
+          (== first 92) (if (and (not (zero? (bit-and flags0 4)))
+                                 (== 91 (if (< (inc next0) end0) (aget bs (inc next0)) 0)))
+                           (.display this)
+                           :none)
+          (== first 91) (if (not (zero? (bit-and flags0 1))) (.footnote this) :none)
+          (== first 60) (.html-block this container)
+          (== first 123) (if widgets (.logic-line this) :none)
+          (== first 61) (if paragraph (.setext this container) :none)
+          (== first 45) (let [tried (.table-block this container)]
+                          (if (= :none tried)
+                            (let [tried (.setext this container)]
+                              (if (= :none tried)
+                                (let [tried (.rule this)]
+                                  (if (= :none tried) (.item this container) tried))
+                                tried))
+                            tried))
+          (== first 42) (let [tried (.rule this)]
+                          (if (= :none tried) (.item this container) tried))
+          (== first 95) (.rule this)
+          (or (== first 43) (<= 48 first 57)) (.item this container)
+          (or (== first 124) (== first 58)) (.table-block this container)
+          :else :none))))
   (continues [this ^longs ns ^long node-id]
-    (let [kind (bit-and (aget ns (* node-id 11)) 0xff)
-          data (aget info (+ (* node-id 8) info-tag))]
+    (let [^longs inf info
+          ^long kind (bit-and (aget ns (* node-id 11)) 0xff)
+          ^long data (aget inf (+ (* node-id 8) info-tag))]
       (cond
         (= kind t-quote)
-        (if (or (> indent 3) (not= 62 (byte-at source end next)))
+        (if (or (> (long indent) 3) (not= 62 (byte-at source (long end) (long next))))
           :off
           (do (.advance-next this)
               (.advance this 1 false)
-              (when (scan/is-space (byte-at source end offset))
+              (when (scan/is-space (byte-at source (long end) (long offset)))
                 (.advance this 1 true))
               :on))
 
@@ -543,31 +645,483 @@
           (if (= tree/none (aget ns (+ (* node-id 11) 9)))
             :off
             (do (.advance-next this) :on))
-          (>= indent (aget info (+ (* node-id 8) info-a)))
-          (do (.advance this (aget info (+ (* node-id 8) info-a)) true) :on)
+          (>= (long indent) (aget inf (+ (* node-id 8) info-a)))
+          (do (.advance this (aget inf (+ (* node-id 8) info-a)) true) :on)
           :else :off)
 
         (= data data-fence)
-        (fence-continues this node-id (aget info (+ (* node-id 8) info-a))
-                         (aget info (+ (* node-id 8) info-b))
-                         (aget info (+ (* node-id 8) info-c)))
+        (.fence-continues this node-id
+                                   (+ (aget inf (+ (* node-id 8) info-a))
+                                      (* (aget inf (+ (* node-id 8) info-b)) 4294967296))
+                                   (aget inf (+ (* node-id 8) info-c)))
 
         (= data data-indented)
         (cond
-          (>= indent 4) (do (.advance this 4 true) :on)
+          (>= (long indent) 4) (do (.advance this 4 true) :on)
           (= 1 blank) (do (.advance-next this) :on)
           :else :off)
 
         (= data data-html)
-        (if (and (= 1 blank) (<= 6 (aget info (+ (* node-id 8) info-a)) 7)) :off :on)
+        (if (and (= 1 blank) (<= 6 (aget inf (+ (* node-id 8) info-a)) 7)) :off :on)
 
         (= data data-note)
         (cond
           (= 1 blank) (do (.advance-next this) :on)
-          (>= indent 4) (do (.advance this 4 true) :on)
+          (>= (long indent) 4) (do (.advance this 4 true) :on)
           :else :off)
 
         :else :off)))
+  (take-defs [this ^long node-id ^long start ^long end]
+    (let [^jotdown.tree.Document d doc
+          ^bytes bytes source
+          ^long edge (alength bytes)
+          ^longs inf info
+          ^jotdown.tree.Buffer own-buf (.own-buffer d)
+          ^bytes own-bs (.bytes-array own-buf)]
+      (loop [^long start start]
+        (cond
+          (>= start end)
+          (do (aset inf (+ (* node-id 8) info-filled) 0)
+              false)
+
+          :else
+          (let [in-source? (< start edge)
+                ^long first-byte (if in-source?
+                                   (bit-and (aget bytes start) 0xff)
+                                   (bit-and (aget own-bs (- start edge)) 0xff))]
+            (if (not= first-byte 91)
+              (if (or (== first-byte 32) (== first-byte 9) (== first-byte 10)
+                      (== first-byte 13) (== first-byte 11) (== first-byte 12))
+                (let [blank? (if in-source?
+                               (scan/all-blank? bytes start (min end edge))
+                               (let [^long e (- end edge)]
+                                 (loop [^long i (- start edge)]
+                                   (if (< i e)
+                                     (if (scan/is-blank (bit-and (aget own-bs i) 0xff))
+                                       (recur (inc i))
+                                       false)
+                                     true))))]
+                  (when blank?
+                    (aset inf (+ (* node-id 8) info-filled) 0))
+                  (not blank?))
+                true)
+              (let [has-colon (if in-source?
+                                (scan/has-label-colon? bytes start (min end edge))
+                                (let [^long e (- end edge)]
+                                  (loop [^long i (inc (- start edge))]
+                                    (cond
+                                      (>= (inc i) e) false
+                                      (and (== (bit-and (aget own-bs i) 0xff) 93)
+                                           (== (bit-and (aget own-bs (inc i)) 0xff) 58)) true
+                                      :else (recur (inc i))))))]
+                (if-not has-colon
+                  true
+                  (let [^String text (if in-source?
+                                       (.text d start end)
+                                       (String. ^bytes (.slice own-buf (- start edge) (- end edge))))]
+                    (if-let [taken (refs/define! (.definitions this) (.getBytes text) own-buf edge)]
+                      (do (.set-span-start d node-id (+ start (long taken)))
+                          (recur (+ start (long taken))))
+                      true))))))))))
+  (parted [this ^long first]
+    (let [^longs inf info
+          ^long nxt (.next doc first)]
+      (and (not= nxt tree/none)
+           (not= (inc (aget inf (+ (* first 8) info-end-line)))
+                 (aget inf (+ (* nxt 8) info-start-line))))))
+  (tight [this ^long list-id]
+    (loop [^long item (.first doc list-id)]
+      (if (= item tree/none)
+        true
+        (if (.parted this item)
+          false
+          (let [loose (loop [^long block (.first doc item)]
+                        (cond
+                          (= block tree/none) false
+                          (.parted this block) true
+                          :else (recur (.next doc block))))]
+            (if loose false (recur (.next doc item))))))))
+  (fence [this]
+    (let [^bytes bytes source
+          ^long end0 end
+          ^jotdown.tree.Document d doc
+          ^long nx next
+          ^long mark (aget bytes nx)
+          ^long len (scan/run-at bytes nx mark)
+          least (if (== mark 36) 2 3)]
+      (if (or (< len least)
+              (and (not= mark 126) (>= (scan/find-until bytes (+ nx len) end0 mark) 0)))
+        :none
+        (let [^long tr (scan/trimmed bytes (+ nx len) end0)
+              ^long start (scan/lo tr)
+              ^long end1 (scan/hi tr)
+              ^long ind indent]
+          (.close-unmatched this)
+          (let [^long node (.add this k-code-block)
+                ^longs inf info]
+            (aset inf (+ (* node 8) info-tag) data-fence)
+            (aset inf (+ (* node 8) info-a) mark)
+            (aset inf (+ (* node 8) info-b) len)
+            (aset inf (+ (* node 8) info-c) ind)
+            (.set-extra d node start end1)
+            (when (entity/escaped bytes start end1)
+              (let [^long edge (alength bytes)
+                    ^jotdown.tree.Buffer own-buf (.own-buffer d)
+                    ^long from (+ edge (.length own-buf))]
+                (entity/unescape bytes start end1 own-buf)
+                (.set-extra d node from (+ edge (.length own-buf)))))
+            (set! offset end0)
+            (set! partial-tab 0)
+            :leaf)))))
+  (joins [this ^long node ^long end ^long start]
+    (or (== end start)
+        (and (< end start)
+             (== t-paragraph (.tag doc node))
+             (scan/all-space? source end start))))
+  (own [this ^long node]
+    (let [^jotdown.tree.Document d doc
+          ^bytes bytes source
+          ^longs inf info
+          ^long edge (alength bytes)
+          ^long tail (+ edge (.own-length d))
+          ^long start (.span-start d node)
+          ^long end (.span-end d node)
+          ^long filled (aget inf (+ (* node 8) info-filled))]
+      (aset inf (+ (* node 8) info-filled) 1)
+      (when-not (and (== filled 1) (== end tail) (>= start edge))
+        (when (== filled 1)
+          (if (< start edge)
+            (.write-source d start end)
+            (.write-own d (- start edge) (- end edge))))
+        (let [^long end1 (+ edge (.own-length d))]
+          (.set-span d node tail end1)))))
+  (closes [this ^long kind]
+    (if (= angle-none (long angle))
+      false
+      (let [^bytes bytes source
+            ^long start (min (long offset) (long end))
+            ^long end0 end
+            ^long from (if (= angle-at (long angle)) (max 0 (- (long angle-at) start)) 0)]
+        (case kind
+          1 (html-blocks/closes-verbatim bytes start end0)
+          2 (html-blocks/holds bytes start end0 from html-comment-end)
+          3 (html-blocks/holds bytes start end0 from html-pi-end)
+          4 (html-blocks/holds bytes start end0 from html-decl-end)
+          5 (html-blocks/holds bytes start end0 from html-cdata-end)
+          false))))
+  (ends? [this ^long kind]
+    (let [^bytes bytes source
+          ^long start (min (long offset) (long end))
+          ^long end0 end]
+      (case (long kind)
+        8 (and (not (wtags/in-fence scan bytes start end0))
+               (some? (wtags/line scan bytes start end0)))
+        9 (do (set! logic (+ logic (long (first (wtags/logic-line bytes start end0)))))
+              (<= logic 0))
+        (.closes this kind))))
+  (fence-indent [this ^long left]
+    (loop [^long left left]
+      (when (and (pos? left) (== 32 (byte-at source (long end) (long offset))))
+        (.advance this 1 true)
+        (recur (dec left))))
+    :on)
+  (fence-continues [this ^long node-id ^long packed ^long ind0]
+    (let [^bytes bytes source
+          ^long end0 end
+          ^long nx next
+          ^long mark (rem packed 4294967296)
+          ^long len (quot packed 4294967296)]
+      (if (and (<= (long indent) 3) (== mark (byte-at bytes end0 nx)))
+        (let [^long run (scan/run-at bytes nx mark)]
+          (if (and (>= run len) (scan/all-space? bytes (+ nx run) end0))
+            (do (.finalize this node-id (long number)) :closed)
+            (.fence-indent this ind0)))
+        (.fence-indent this ind0))))
+  (text-bytes [this ^long start ^long end]
+    (let [^bytes bytes source
+          ^long edge (alength bytes)]
+      (if (< start edge)
+        (Arrays/copyOfRange bytes start (min end edge))
+        (.slice (.own-buffer doc) (- start edge) (- end edge)))))
+  (formula-block [this ^long node-id ^long mark]
+    (when (not (zero? (bit-and flags 4)))
+      (let [^jotdown.tree.Document d doc
+            ^bytes bytes source
+            ^long edge (alength bytes)
+            ^long is (.extra-start d node-id)
+            ^long ie (.extra-end d node-id)
+            ^long n (- ie is)
+            math? (if (== mark 36)
+                    true
+                    (if (< is edge)
+                      (and (>= n 4)
+                           (== 109 (bit-and (aget bytes is) 0xff))
+                           (== 97 (bit-and (aget bytes (+ is 1)) 0xff))
+                           (== 116 (bit-and (aget bytes (+ is 2)) 0xff))
+                           (== 104 (bit-and (aget bytes (+ is 3)) 0xff))
+                           (or (== n 4)
+                               (let [c (bit-and (aget bytes (+ is 4)) 0xff)]
+                                 (or (== c 32) (== c 9) (== c 10) (== c 13)))))
+                      (let [^bytes own (.bytes-array (.own-buffer d))
+                            ^long o (- is edge)]
+                        (and (>= n 4)
+                             (== 109 (bit-and (aget own o) 0xff))
+                             (== 97 (bit-and (aget own (+ o 1)) 0xff))
+                             (== 116 (bit-and (aget own (+ o 2)) 0xff))
+                             (== 104 (bit-and (aget own (+ o 3)) 0xff))
+                             (or (== n 4)
+                                 (let [c (bit-and (aget own (+ o 4)) 0xff)]
+                                   (or (== c 32) (== c 9) (== c 10) (== c 13))))))))]
+        (when math?
+          (.set-kind d node-id k-math-block)
+          (let [^long start (.span-start d node-id)
+                ^long end1 (.span-end d node-id)
+                ^long last (- end1 1)
+                nl? (and (> end1 start)
+                         (== 10 (if (< last edge)
+                                  (bit-and (aget bytes last) 0xff)
+                                  (bit-and (.byte-at ^jotdown.tree.Buffer (.own-buffer d)
+                                                     (- last edge)) 0xff))))]
+            (.set-span-end d node-id (if nl? last end1)))))))
+  (trim-code [this ^long node-id ^long line-number]
+    (let [^jotdown.tree.Document d doc
+          ^longs inf info
+          ^long start (.span-start d node-id)
+          ^bytes text (.text-bytes this start (.span-end d node-id))
+          ^long packed
+          (loop [^long end0 (alength text) ^long blank 0]
+            (if (pos? end0)
+              (let [^long line-start (inc (or (last-index-of text 10 (- end0 2)) -1))]
+                (if (scan/any-nonblank? text line-start end0)
+                  (+ end0 (* blank 4294967296))
+                  (recur line-start (inc blank))))
+              (+ end0 (* blank 4294967296))))
+          ^long cut (rem packed 4294967296)
+          ^long blank (quot packed 4294967296)]
+      (.set-span-end d node-id (+ start cut))
+      (aset inf (+ (* node-id 8) info-end-line)
+            (max (aget inf (+ (* node-id 8) info-start-line))
+                 (max 0 (- line-number blank))))))
+  (unlink-emptied [this ^long list-id]
+    (let [^jotdown.tree.Document d doc
+          ^longs inf info]
+      (loop [^long item (.first d list-id)]
+        (when (not= item tree/none)
+          (loop [^long block (.first d item)]
+            (when (not= block tree/none)
+              (let [^long nxt (.next d block)]
+                (when (and (= t-paragraph (.tag d block))
+                           (zero? (aget inf (+ (* block 8) info-filled))))
+                  (.unlink d block))
+                (recur nxt))))
+          (recur (.next d item))))))
+  (advance-to-end [this]
+    (set! offset end)
+    (set! partial-tab 0)
+    nil)
+  (heading [this]
+    (let [^bytes bytes source
+          ^long end0 end
+          ^jotdown.tree.Document d doc
+          ^long nx next
+          ^long level (scan/run-at bytes nx 35)]
+      (if (or (> level 6)
+              (and (< (+ nx level) end0) (not (scan/is-space (aget bytes (+ nx level))))))
+        :none
+        (do (.advance-next this)
+            (.advance this level false)
+            (.close-unmatched this)
+            (let [^long node (.add this (+ k-heading (* (min level 6) 256)))
+                  ^longs inf (.info-array this)
+                  ^long tr (scan/trimmed bytes (long offset) (long end))
+                  ^long start (dec (rem tr 4294967296))
+                  ^long end1 (dec (quot tr 4294967296))
+                  close (loop [^long close end1]
+                          (if (and (> close start) (== 35 (aget bytes (dec close))))
+                            (recur (dec close))
+                            close))
+                  ^long end2 (if (= close start)
+                               start
+                               (if (and (< close end1) (scan/is-space (aget bytes (dec close))))
+                                 (let [^long tr2 (scan/trimmed bytes start close)]
+                                   (dec (quot tr2 4294967296)))
+                                 end1))]
+              (.set-span d node start end2)
+              (aset inf (+ (* node 8) info-filled) 1)
+              (.advance-to-end this)
+              :leaf)))))
+  (display [this]
+    (let [^bytes bytes source
+          ^jotdown.tree.Document d doc
+          ^long before offset
+          ^long line-start (loop [^long i (dec before)]
+                             (cond
+                               (neg? i) 0
+                               (let [c (aget bytes i)] (or (== c 10) (== c 13))) (inc i)
+                               :else (recur (dec i))))]
+      (if-let [found (formula/display bytes line-start before next)]
+        (let [tex (nth found 0)
+              ^long stop (long (nth found 1))
+              ^long edge (alength bytes)]
+          (.close-unmatched this)
+          (let [^long node (.add this k-math-block)
+                ^long from (+ edge (.own-length d))]
+            (.write-string d tex)
+            (.set-span d node from (+ edge (.own-length d)))
+            (loop []
+              (let [^long ending (scan/line-end bytes (long end))]
+                (when (and (>= ending 0) (< ending stop))
+                  (let [crlf (and (<= (+ ending 2) edge)
+                                  (== 13 (aget bytes ending)) (== 10 (aget bytes (inc ending))))]
+                    (set! end (+ ending 1 (if crlf 1 0)))
+                    (set! number (inc number))
+                    (recur)))))
+            (set! end (let [^long e (scan/line-end bytes stop)] (if (< e 0) edge e)))
+            (.finalize this node (long number))
+            (.advance-to-end this)
+            :leaf))
+        :none)))
+  (widget-block [this ^long kind]
+    (.close-unmatched this)
+    (let [^long node (.add this k-html-block)
+          ^longs inf (.info-array this)]
+      (aset inf (+ (* node 8) info-tag) data-html)
+      (aset inf (+ (* node 8) info-a) kind)
+      :leaf))
+  (logic-line [this]
+    (if (some? (wtags/logic-open source (long next) (long end)))
+      (do (set! logic 0)
+          (.widget-block this 9))
+      :none))
+  (html-block [this ^long container]
+    (let [^bytes bytes source
+          ^jotdown.tree.Document d doc
+          widgets0 widgets
+          ^long nx next
+          ^long end0 end]
+      (if-let [name (and widgets0
+                         (wtags/opener (Arrays/copyOfRange bytes nx end0) (:blocks widgets0)))]
+        (do (set! scan (wtags/scan-of name))
+            (.widget-block this 8))
+        (let [inline (and widgets0
+                          (some? (wtags/opener (Arrays/copyOfRange bytes nx end0) (:inlines widgets0))))
+              kind (html-blocks/opens bytes nx end0)]
+          (if (nil? kind)
+            :none
+            (let [lazy (and (not= old-tip last-matched)
+                            (= t-paragraph (.tag d (long tip))))]
+              (if (and (= 7 kind) (or (= t-paragraph (.tag d container)) lazy inline))
+                :none
+                (do (.close-unmatched this)
+                    (let [^long node (.add this k-html-block)
+                          ^longs inf (.info-array this)]
+                      (aset inf (+ (* node 8) info-tag) data-html)
+                      (aset inf (+ (* node 8) info-a) kind)
+                      :leaf)))))))))
+  (setext [this ^long container]
+    (let [^bytes bytes source
+          ^jotdown.tree.Document d doc
+          ^long rest-start next
+          ^long mark (aget bytes rest-start)
+          ^long run (scan/run-at bytes rest-start mark)]
+      (if (or (not= t-paragraph (.tag d container))
+              (not (rest-is-blank bytes (+ rest-start run) (long end))))
+        :none
+        (do (.close-unmatched this)
+            (if-not (.take-defs this container (.span-start d container) (.span-end d container))
+              :none
+              (do (.set-kind d container (+ k-heading (* (if (== mark 61) 1 2) 256)))
+                  (.advance-to-end this)
+                  :leaf))))))
+  (rule [this]
+    (if (zero? (scan/line-rule? source (long next) (long end)))
+      :none
+      (do (.close-unmatched this)
+          (.add this k-rule)
+          (.advance-to-end this)
+          :leaf)))
+  (table-block [this ^long container]
+    (let [^bytes bytes source
+          ^jotdown.tree.Document d doc
+          ^long rest-start next
+          ^long end0 end]
+      (if (or (zero? (bit-and flags 1)) (not= t-paragraph (.tag d container)))
+        :none
+        (let [shaped (scan/delimiter-shaped? bytes rest-start end0)
+              item (and (== 45 (aget bytes rest-start))
+                        (< (inc rest-start) end0)
+                        (scan/is-space (aget bytes (inc rest-start)))
+                        (not (rest-is-blank bytes (+ rest-start 2) end0)))
+              piped (>= (scan/find-until bytes rest-start end0 124) 0)]
+          (if (or (not shaped) item (not piped))
+            :none
+            (let [^long first (count (.aligns-vector d))
+                  ^longs out (long-array (+ 2 (* 2 (inc (quot (- end0 rest-start) 2)))))
+                  ^long n (table/cells-into bytes rest-start end0 out)
+                  valid (loop [^long i 0 ok true]
+                          (if (< i n)
+                            (if-let [align (table/align bytes (aget out (* 2 i))
+                                                         (aget out (inc (* 2 i))))]
+                              (do (.push-align d align) (recur (inc i) ok))
+                              (recur (inc i) false))
+                            ok))
+                  ^long columns (- (count (.aligns-vector d)) first)
+                  ^long span-start (.span-start d container)
+                  ^long span-end (.span-end d container)
+                  ^bytes text (.text-bytes this span-start span-end)
+                  ^long tlen (alength text)
+                  ^long body-len (if (and (pos? tlen) (== 10 (aget text (dec tlen))))
+                                   (dec tlen)
+                                   tlen)
+                  ^long line (inc (or (last-index-of text 10 (dec body-len)) -1))
+                  ^longs hout (long-array (+ 2 (* 2 (inc (quot (- body-len line) 2)))))
+                  ^long headers (table/cells-into text line body-len hout)
+                  ^long hr (scan/trimmed text line body-len)
+                  ^long h-start (dec (rem hr 4294967296))
+                  ^long h-end (dec (quot hr 4294967296))
+                  lone (and (= 1 (- h-end h-start)) (== 124 (aget text h-start)))]
+              (if (or (not valid) lone (not= headers columns))
+                (do (.truncate-aligns d first) :none)
+                (do (.close-unmatched this)
+                    (let [^long header-start (+ span-start line)
+                          ^long table-id (if (zero? line)
+                                           (do (.set-kind d container k-table) container)
+                                           (do (.set-span-end d container header-start)
+                                               (.finalize this container (max 0 (- (long number) 2)))
+                                               (let [^long tid (.add this k-table)
+                                                     ^longs inf (.info-array this)]
+                                                 (aset inf (+ (* tid 8) info-start-line) (dec (long number)))
+                                                 tid)))
+                          ^longs inf (.info-array this)]
+                      (.set-num d table-id first)
+                      (.set-extra d table-id columns 0)
+                      (.set-span d table-id 0 0)
+                      (let [^long row (.node this table-id k-row-head
+                                             (+ header-start (* (+ span-start body-len) 4294967296)))]
+                        (aset ^longs (.info-array this) (+ (* row 8) info-open) 0))
+                      (.advance-to-end this)
+                      :leaf)))))))))
+  (footnote [this]
+    (let [^bytes bytes source
+          ^long end0 end
+          ^long nx next]
+      (if (not= 94 (byte-at bytes end0 (inc nx)))
+        :none
+        (let [^long start (+ nx 2)
+              ^long stop (notes/stop bytes start end0)
+              name (notes/label bytes start stop)]
+          (if (or (nil? name) (not= 58 (byte-at bytes end0 (inc stop))))
+            :none
+            (do (.advance-next this)
+                (.advance this (- (+ stop 2) nx) false)
+                (while (scan/is-space (byte-at bytes end0 (long offset)))
+                  (.advance this 1 true))
+                (.close-unmatched this)
+                (let [^long node (.add this k-footnote)
+                      ^longs inf (.info-array this)]
+                  (aset inf (+ (* node 8) info-tag) data-note)
+                  (notes/define! notes-atom name node)
+                  :container)))))))
   (line-end [this ^long line-start ^long line-end]
     (set! old-tip tip)
     (set! offset line-start)
@@ -580,30 +1134,54 @@
           ^bytes bs source
           ^longs inf info
           ^longs ns (.nodes-array d)
-          container (loop [container 0]
-                      (let [last0 (aget ns (+ (* container 11) 10))]
-                        (if (or (= last0 tree/none)
-                                (zero? (aget inf (+ (* last0 8) info-open))))
-                          container
-                          (do (.find-next-nonspace this bs)
-                              (let [go (.continues this ns last0)]
-                                (cond
-                                  (= go :on) (recur last0)
-                                  (= go :off) (aget ns (+ (* last0 11) 6))
-                                  :else -1))))))]
+          ^long container (loop [^long container 0]
+                            (let [^long last0 (aget ns (+ (* container 11) 10))]
+                              (if (or (= last0 tree/none)
+                                      (zero? (aget inf (+ (* last0 8) info-open))))
+                                container
+                                (do
+                                  (let [^long off0 offset
+                                        ^long end0 end]
+                                    (if (or (>= off0 end0)
+                                            (let [c (aget bs off0)]
+                                              (and (not= c 32) (not= c 9))))
+                                      (do (set! blank (if (>= off0 end0) 1 0))
+                                          (set! next off0)
+                                          (set! next-column column)
+                                          (set! indent 0))
+                                      (.find-next-nonspace this bs)))
+                                  (let [go (.continues this ns last0)]
+                                    (cond
+                                      (= go :on) (recur last0)
+                                      (= go :off) (aget ns (+ (* last0 11) 6))
+                                      :else -1))))))]
       (when (not= container -1)
         (set! last-matched container)
-        (let [kind (bit-and (aget ns (* container 11)) 0xff)]
-          (loop [container container
+        (let [^long kind (bit-and (aget ns (* container 11)) 0xff)]
+          (loop [^long container container
                  leaf (or (= kind t-code-block) (= kind t-html-block))]
             (if leaf
               (.place this container)
-              (do (.find-next-nonspace this bs)
-                  (let [started (if (= 1 blank) :none (.start this container))]
-                    (case started
-                      :none (do (.advance-next this) (.place this container))
-                      :container (recur tip false)
-                      :leaf (recur tip true)))))))))))
+              (do
+                (let [^long off0 offset
+                      ^long end0 end]
+                  (if (or (>= off0 end0)
+                          (let [c (aget bs off0)]
+                            (and (not= c 32) (not= c 9))))
+                    (do (set! blank (if (>= off0 end0) 1 0))
+                        (set! next off0)
+                        (set! next-column column)
+                        (set! indent 0))
+                    (.find-next-nonspace this bs)))
+                (let [started (if (= 1 blank) :none (.start this container))]
+                  (case started
+                    :none (do (set! offset (long next))
+                              (set! column (long next-column))
+                              (set! partial-tab 0)
+                              (.place this container))
+                    :container (recur (long tip) false)
+                    :leaf (recur (long tip) true)))))))))))
+
 
 (defn- info-at
   "^longs slot `slot` of the block `node`."
@@ -622,105 +1200,25 @@
   [^bytes bytes ^long end ^long at]
   (if (< at end) (aget bytes at) 0))
 
-(defn- advance-to-end
-  [^Blocks b]
-  (set! (.offset b) (.end b))
-  (set! (.partial-tab b) 0))
+
 
 ;; ---- Adding the line to a block ---------------------------------------------
 
-(defn- joins
-  "Whether a line at `start` goes on a text that ends at `end` in the source:
-  right after it, or after an indent a paragraph drops anyway."
-  [^Blocks b ^jotdown.tree.Document doc ^longs info ^long node ^long end ^long start]
-  (or (== end start)
-      (and (< end start)
-           (== (.tag doc node) t-paragraph)
-           (scan/all-space? (.source b) end start))))
 
-(defn- own
-  "The text of `node` moved to the end of the document's own text, where it can
-  grow."
-  [^Blocks b ^long node ^jotdown.tree.Document doc ^bytes bytes ^longs info]
-  (let [edge (alength bytes)
-        _ (.room doc)
-        tail (+ edge (.own-length doc))
-        start (.span-start doc node)
-        end (.span-end doc node)
-        filled (info-at info node info-filled)]
-    (set-info info node info-filled 1)
-    (when-not (and (= filled 1) (== end tail) (>= start edge))
-      (when (= filled 1)
-        (if (< start edge)
-          (.write-source doc start end)
-          (.write-own doc (- start edge) (- end edge))))
-      (let [end (+ edge (.own-length doc))]
-        (.set-span doc node tail end)))))
+
+
 
 ;; ---- Reading the lines -------------------------------------------------------
 
-(defn- all-closed
-  [^Blocks b]
-  (== (.old-tip b) (.last-matched b)))
 
-(def ^:private html-comment-end (.getBytes "-->"))
-(def ^:private html-pi-end (.getBytes "?>"))
-(def ^:private html-decl-end (.getBytes ">"))
-(def ^:private html-cdata-end (.getBytes "]]>"))
 
-(defn- closes
-  "Whether the line holds what closes an HTML block of `kind`, one of the first
-  five."
-  [^Blocks b ^long kind]
-  (if (= angle-none (.angle b))
-    false
-    (let [^bytes bytes (.source b)
-          start (min (.offset b) (.end b))
-          end (.end b)
-          from (if (= angle-at (.angle b)) (max 0 (- (.angle-at b) start)) 0)]
-      (case kind
-        1 (html-blocks/closes-verbatim bytes start end)
-        2 (html-blocks/holds bytes start end from html-comment-end)
-        3 (html-blocks/holds bytes start end from html-pi-end)
-        4 (html-blocks/holds bytes start end from html-decl-end)
-        5 (html-blocks/holds bytes start end from html-cdata-end)
-        false))))
 
-(defn- ends?
-  "Whether the line ends the block of `kind` open as the tip: one of the first
-  five kinds of HTML block, a component (8) or a block of logic (9)."
-  [^Blocks b ^long kind]
-  (let [^bytes bytes (.source b)
-        start (min (.offset b) (.end b))
-        end (.end b)]
-    (case (long kind)
-      8 (and (not (wtags/in-fence (.scanner b) bytes start end))
-             (some? (wtags/line (.scanner b) bytes start end)))
-      9 (do (set! (.logic b) (+ (.logic b) (first (wtags/logic-line bytes start end))))
-            (<= (.logic b) 0))
-      (closes b kind))))
 
-(defn- fence-indent
-  "The fence's own indent is taken off each line of its code."
-  [^Blocks b ^long indent]
-  (let [^bytes bytes (.source b)
-        end (.end b)]
-    (loop [left indent]
-      (when (and (pos? left) (== 32 (byte-at bytes end (.offset b))))
-        (.advance b 1 true)
-        (recur (dec left))))
-  :on))
 
-(defn- fence-continues
-  [^Blocks b ^long node-id ^long mark ^long len ^long indent]
-  (let [^bytes bytes (.source b)
-        end (.end b)]
-    (if (and (<= (.indent b) 3) (== mark (byte-at bytes end (.next b))))
-      (let [run (scan/run-at bytes (.next b) mark)]
-        (if (and (>= run len) (scan/all-space? bytes (+ (.next b) run) end))
-          (do (.finalize b node-id (.number b)) :closed)
-          (fence-indent b indent)))
-      (fence-indent b indent))))
+
+
+
+
 
 
 
@@ -728,429 +1226,45 @@
   [^bytes bytes ^long from ^long to]
   (scan/all-space? bytes from to))
 
-(defn- last-index-of
-  [^bytes text ^long byte ^long from]
-  (loop [i from]
-    (if (neg? i)
-      nil
-      (if (== byte (aget text i)) i (recur (dec i))))))
-
-(defn- heading
-  [^Blocks b]
-  (let [^bytes bytes (.source b)
-        end (.end b)
-        ^jotdown.tree.Document doc (.document b)
-        level (scan/run-at bytes (.next b) 35)]
-    (if (or (> level 6)
-            (and (< (+ (.next b) level) end) (not (scan/is-space (aget bytes (+ (.next b) level))))))
-      :none
-      (do (.advance-next b)
-          (.advance b level false)
-          (.close-unmatched b)
-          (let [node (.add b (tree/kind :heading (min level 6)))
-                ^longs info (.info-array b)
-                tr (scan/trimmed bytes (.offset b) (.end b))
-                start (scan/lo tr)
-                end (scan/hi tr)
-                ;; A closing run of `#`s is not part of the heading when a space comes before it.
-                close (loop [close end]
-                        (if (and (> close start) (== 35 (aget bytes (dec close))))
-                          (recur (dec close))
-                          close))
-                end (if (= close start)
-                      start
-                      (if (and (< close end) (scan/is-space (aget bytes (dec close))))
-                        (scan/hi (scan/trimmed bytes start close))
-                        end))]
-            (.set-span doc node start end)
-            (set-info info node info-filled 1)
-            (advance-to-end b)
-            :leaf)))))
-
-(defn- fence
-  [^Blocks b]
-  (let [^bytes bytes (.source b)
-        end (.end b)
-        ^jotdown.tree.Document doc (.document b)
-        mark (aget bytes (.next b))
-        len (scan/run-at bytes (.next b) mark)
-        ;; A formula's fence is two dollars or more; a backtick's or a dollar's has
-        ;; none of its marks after it on its line, so `$$x$$` is a formula in a paragraph.
-        least (if (== mark 36) 2 3)]
-    (if (or (< len least)
-            (and (not= mark 126) (>= (scan/find-until bytes (+ (.next b) len) end mark) 0)))
-      :none
-      (let [tr (scan/trimmed bytes (+ (.next b) len) (.end b))
-            start (scan/lo tr)
-            end (scan/hi tr)
-            indent (.indent b)]
-        (.close-unmatched b)
-        (let [node (.add b k-code-block)
-              ^longs info (.info-array b)]
-          (set-info info node info-tag data-fence)
-          (set-info info node info-a mark)
-          (set-info info node info-b len)
-          (set-info info node info-c indent)
-          (.set-extra doc node start end)
-          (when (entity/escaped bytes start end)
-            (.room doc)
-            (let [from (+ (alength bytes) (.own-length doc))]
-              (entity/unescape bytes start end (.own-buffer doc))
-              (.set-extra doc node from (+ (alength bytes) (.own-length doc)))))
-          (advance-to-end b)
-          :leaf)))))
-
-(defn- display
-  "A formula in `\\[` and `\\]`: its lines are taken at once, and the pass goes on
-  after them."
-  [^Blocks b]
-  (let [^bytes bytes (.source b)
-        ^jotdown.tree.Document doc (.document b)
-        before (.offset b)
-        line-start (loop [i (dec before)]
-                     (cond
-                       (neg? i) 0
-                       (let [c (aget bytes i)] (or (== c 10) (== c 13))) (inc i)
-                       :else (recur (dec i))))]
-    (if-let [[tex stop] (formula/display bytes line-start before (.next b))]
-      (do (.close-unmatched b)
-          (let [node (.add b k-math-block)]
-            (.room doc)
-            (let [from (+ (alength bytes) (.own-length doc))]
-              (.write-string doc tex)
-              (.set-span doc node from (+ (alength bytes) (.own-length doc))))
-            (loop []
-              (let [ending (scan/line-end bytes (.end b))]
-                (when (and (>= ending 0) (< ending stop))
-                  (let [crlf (and (<= (+ ending 2) (alength bytes))
-                                  (== 13 (aget bytes ending)) (== 10 (aget bytes (inc ending))))]
-                    (set! (.end b) (+ ending 1 (if crlf 1 0)))
-                    (set! (.number b) (inc (.number b)))
-                    (recur)))))
-            (set! (.end b) (let [e (scan/line-end bytes stop)] (if (< e 0) (alength bytes) e)))
-            (.finalize b node (.number b))
-            (advance-to-end b)
-            :leaf))
-      :none)))
-
-(defn- widget-block
-  "A component (8) or a block of logic (9), kept whole as a block of HTML is."
-  [^Blocks b ^long kind]
-  (.close-unmatched b)
-  (let [node (.add b k-html-block)
-        ^longs info (.info-array b)]
-    (set-info info node info-tag data-html)
-    (set-info info node info-a kind)
-    :leaf))
-
-(defn- logic-line
-  "`{#each …}` or `{#if …}` alone on its line opens a block of logic."
-  [^Blocks b]
-  (if (some? (wtags/logic-open (.source b) (.next b) (.end b)))
-    (do (set! (.logic b) 0)
-        (widget-block b 9))
-    :none))
-
-(defn- html
-  [^Blocks b ^long container]
-  (let [^bytes bytes (.source b)
-        ^jotdown.tree.Document doc (.document b)
-        widgets (.widgets-list b)]
-    (if-let [name (and widgets
-                       (wtags/opener (Arrays/copyOfRange bytes (.next b) (.end b)) (:blocks widgets)))]
-      (do (set! (.scan b) (wtags/scan-of name))
-          (widget-block b 8))
-      (let [inline (and widgets
-                        (some? (wtags/opener (Arrays/copyOfRange bytes (.next b) (.end b)) (:inlines widgets))))
-            kind (html-blocks/opens bytes (.next b) (.end b))]
-        (if (nil? kind)
-          :none
-          ;; A lone tag does not interrupt a paragraph; an inline component starts one.
-          (let [lazy (and (not (all-closed b)) (= t-paragraph (.tag doc (.tip b))))]
-            (if (and (= 7 kind) (or (= t-paragraph (.tag doc container)) lazy inline))
-              :none
-              (do (.close-unmatched b)
-                  (let [node (.add b k-html-block)
-                        ^longs info (.info-array b)]
-                    (set-info info node info-tag data-html)
-                    (set-info info node info-a kind)
-                    :leaf)))))))))
-
-(defn- setext
-  "A line of `=` or `-` under a paragraph makes it a heading."
-  [^Blocks b ^long container]
-  (let [^bytes bytes (.source b)
-        ^jotdown.tree.Document doc (.document b)
-        rest-start (.next b)
-        mark (aget bytes rest-start)
-        run (scan/run-at bytes rest-start mark)]
-    (if (or (not= t-paragraph (.tag doc container))
-            (not (rest-is-blank bytes (+ rest-start run) (.end b))))
-      :none
-      (do (.close-unmatched b)
-          (if-not (definitions b container (.span-start doc container) (.span-end doc container))
-            :none
-            (do (.set-kind doc container (tree/kind :heading (if (== mark 61) 1 2)))
-                (advance-to-end b)
-                :leaf))))))
-
-(defn- rule
-  [^Blocks b]
-  (let [^bytes bytes (.source b)]
-    (if (zero? (scan/line-rule? bytes (.next b) (.end b)))
-      :none
-      (do (.close-unmatched b)
-          (.add b k-rule)
-          (advance-to-end b)
-          :leaf))))
 
 
 
-(defn- table
-  "A delimiter row under a paragraph's last line, with as many cells as that
-  line, makes the line a table's header."
-  [^Blocks b ^long container]
-  (let [^bytes bytes (.source b)
-        ^jotdown.tree.Document doc (.document b)
-        rest-start (.next b)
-        end (.end b)]
-    (if (or (zero? (bit-and (.flags b) 1)) (not= t-paragraph (.tag doc container)))
-      :none
-      (let [shaped (scan/delimiter-shaped? bytes rest-start end)
-            ;; A list item that can interrupt the paragraph is one before it is a row of
-            ;; dashes: GitHub's parser tries a table after every block of CommonMark's.
-            item (and (== 45 (aget bytes rest-start))
-                      (< (inc rest-start) end)
-                      (scan/is-space (aget bytes (inc rest-start)))
-                      (not (rest-is-blank bytes (+ rest-start 2) end)))
-            piped (>= (scan/find-until bytes rest-start end 124) 0)]
-        (if (or (not shaped) item (not piped))
-          :none
-          (let [first (count (.aligns-vector doc))
-                ^longs out (long-array (+ 2 (* 2 (inc (quot (- end rest-start) 2)))))
-                n (table/cells-into bytes rest-start end out)
-                valid (loop [i 0 ok true]
-                        (if (< i n)
-                          (if-let [align (table/align bytes (aget out (* 2 i)) (aget out (inc (* 2 i))))]
-                            (do (.push-align doc align) (recur (inc i) ok))
-                            (recur (inc i) false))
-                          ok))
-                columns (- (count (.aligns-vector doc)) first)
-                span-start (.span-start doc container)
-                span-end (.span-end doc container)
-                ^bytes text (.getBytes ^String (.text doc span-start span-end))
-                body-len (if (and (pos? (alength text)) (== 10 (aget text (dec (alength text)))))
-                           (dec (alength text))
-                           (alength text))
-                line (inc (or (last-index-of text 10 (dec body-len)) -1))
-                hout (long-array (+ 2 (* 2 (inc (quot (- body-len line) 2)))))
-                headers (table/cells-into text line body-len hout)
-                hr (scan/trimmed text line body-len)
-                h-start (scan/lo hr)
-                h-end (scan/hi hr)
-                ;; A header that is a pipe alone has no cell to head a column with.
-                lone (and (= 1 (- h-end h-start)) (== 124 (aget text h-start)))]
-            (if (or (not valid) lone (not= headers columns))
-              (do (.truncate-aligns doc first) :none)
-              (do (.close-unmatched b)
-                  (let [header-start (+ span-start line)
-                        table-id (if (zero? line)
-                                   (do (.set-kind doc container k-table) container)
-                                   ;; The lines above the header stay a paragraph.
-                                   (do (.set-span-end doc container header-start)
-                                       (.finalize b container (max 0 (- (.number b) 2)))
-                                       (let [table-id (.add b k-table)
-                                             ^longs info (.info-array b)]
-                                         (set-info info table-id info-start-line (dec (.number b)))
-                                         table-id)))
-                        ^longs info (.info-array b)]
-                    (.set-num doc table-id first)
-                    (.set-extra doc table-id columns 0)
-                    (.set-span doc table-id 0 0)
-                    (let [row (.node b table-id k-row-head (tree/pack-span header-start (+ span-start body-len)))]
-                      (set-info (.info-array b) row info-open 0))
-                    (advance-to-end b)
-                    :leaf)))))))))
 
-(defn- footnote
-  [^Blocks b]
-  (let [^bytes bytes (.source b)
-        end (.end b)
-        next (.next b)]
-    (if (not= 94 (byte-at bytes end (inc next)))
-      :none
-      (let [start (+ next 2)
-            stop (notes/stop bytes start end)
-            name (notes/label bytes start stop)]
-        (if (or (nil? name) (not= 58 (byte-at bytes end (inc stop))))
-          :none
-          (do (.advance-next b)
-              (.advance b (- (+ stop 2) (.next b)) false)
-              ;; The spaces after the colon are the marker's: what follows is the
-              ;; definition's text.
-              (while (scan/is-space (byte-at bytes end (.offset b)))
-                (.advance b 1 true))
-              (.close-unmatched b)
-              (let [node (.add b k-footnote)
-                    ^longs info (.info-array b)]
-                (set-info info node info-tag data-note)
-                (notes/define! (.footnotes b) name node)
-                :container)))))))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 ;; ---- A block closed ----------------------------------------------------------
 
-(defn- text-bytes
-  "The text of `span` as bytes, whether the source holds it or the own text does."
-  [^Blocks b ^jotdown.tree.Document doc ^long start ^long end]
-  (let [^bytes bytes (.source b)
-        edge (alength bytes)]
-    (if (< start edge)
-      (Arrays/copyOfRange bytes start (min end edge))
-      (.slice (.own-buffer doc) (- start edge) (- end edge)))))
 
-(defn- definitions
-  "The definitions a paragraph starts with, taken out of it: whether any text is
-  left."
-  [^Blocks b ^long node-id ^long start ^long end]
-  (let [^jotdown.tree.Document doc (.document b)
-        ^bytes bytes (.source b)
-        edge (alength bytes)]
-    (loop [start start]
-      (cond
-        (>= start end)
-        (do (set-info (.info-array b) node-id info-filled 0)
-            false)
 
-        :else
-        (let [in-source? (< start edge)
-              first-byte (if in-source?
-                           (aget bytes start)
-                           (.byte-at ^jotdown.tree.Buffer (.own-buffer doc) (- start edge)))]
-          (if (not= first-byte 91)
-            ;; Most paragraphs start with a letter: nothing to define, not blank.
-            (if (or (== first-byte 32) (== first-byte 9) (== first-byte 10)
-                    (== first-byte 13) (== first-byte 11) (== first-byte 12))
-              (let [blank? (if in-source?
-                             (scan/all-blank? bytes start (min end edge))
-                             (let [^jotdown.tree.Buffer own-buf (.own-buffer doc)
-                                   e (- end edge)]
-                               (loop [i (- start edge)]
-                                 (if (< i e)
-                                   (if (scan/is-blank (.byte-at own-buf i))
-                                     (recur (inc i))
-                                     false)
-                                   true))))]
-                (when blank?
-                  (set-info (.info-array b) node-id info-filled 0))
-                (not blank?))
-              true)
-            ;; A definition has its colon right after its label: most bracketed text has none.
-            (let [^jotdown.tree.Buffer own-buf (.own-buffer doc)
-                  has-colon (if in-source?
-                              (scan/has-label-colon? bytes start (min end edge))
-                              (let [e (- end edge)]
-                                (loop [i (inc (- start edge))]
-                                  (cond
-                                    (>= (inc i) e) false
-                                    (and (== (.byte-at own-buf i) 93)
-                                         (== (.byte-at own-buf (inc i)) 58)) true
-                                    :else (recur (inc i))))))]
-              (if-not has-colon
-                true
-                (let [^String text (if in-source?
-                                     (.text doc start end)
-                                     (String. ^bytes (.slice own-buf (- start edge) (- end edge))))]
-                  (if-let [taken (refs/define! (.definitions b) (.getBytes text) own-buf edge)]
-                    (do (.set-span-start doc node-id (+ start taken))
-                        (recur (+ start taken)))
-                    true))))))))))
 
-(defn- formula-block
-  "A fence of dollars, or one whose language is `math`, is a formula where
-  formulas are read: its text the LaTeX, with no line ending after it."
-  [^Blocks b ^long node-id ^long mark]
-  (when (not (zero? (bit-and (.flags b) 4)))
-    (let [^jotdown.tree.Document doc (.document b)
-          start (.span-start doc node-id)
-          end (.span-end doc node-id)
-          info-text (.text doc (.extra-start doc node-id) (.extra-end doc node-id))
-          math (or (== mark 36)
-                   (let [n (count info-text)
-                         word-end (loop [i 0]
-                                    (if (and (< i n)
-                                             (let [c (.charAt ^String info-text i)]
-                                               (not (or (= c \space) (= c \tab) (= c \newline) (= c \return)))))
-                                      (recur (inc i))
-                                      i))]
-                     (and (= word-end 4)
-                          (.startsWith ^String info-text "math"))))]
-      (when math
-        (.set-kind doc node-id k-math-block)
-        (let [text (.text doc start end)]
-          (.set-span-end doc node-id (- end (if (.endsWith ^String text "\n") 1 0))))))))
 
-(defn- trim-code
-  "An indented code block ends at its last line that is not blank, in its lines
-  as in its text: a list judged by the blank lines between its blocks must see
-  the ones after it."
-  [^Blocks b ^long node-id ^long line-number]
-  (let [^jotdown.tree.Document doc (.document b)
-        ^longs info (.info-array b)
-        start (.span-start doc node-id)
-        ^bytes text (text-bytes b doc start (.span-end doc node-id))
-        [cut blank]
-        (loop [end (alength text) blank 0]
-          (if (pos? end)
-            (let [line-start (inc (or (last-index-of text 10 (- end 2)) -1))]
-              (if (scan/any-nonblank? text line-start end)
-                [end blank]
-                (recur line-start (inc blank))))
-            [end blank]))]
-    (.set-span-end doc node-id (+ start cut))
-    (set-info info node-id info-end-line
-              (max (info-at info node-id info-start-line) (max 0 (- line-number blank))))))
 
-(defn- unlink-emptied
-  "The paragraphs of `list`'s items that were only definitions, taken out once
-  it is judged."
-  [^Blocks b ^long list-id]
-  (let [^jotdown.tree.Document doc (.document b)
-        ^longs info (.info-array b)]
-    (loop [item (.first doc list-id)]
-      (when (not= item tree/none)
-        (loop [block (.first doc item)]
-          (when (not= block tree/none)
-            (let [next (.next doc block)]
-              (when (and (= t-paragraph (.tag doc block)) (zero? (info-at info block info-filled)))
-                (.unlink doc block))
-              (recur next))))
-        (recur (.next doc item))))))
 
-(defn- parted
-  "Whether a blank line parts `first` from the sibling after it."
-  [^Blocks b ^long first]
-  (let [^jotdown.tree.Document doc (.document b)
-        ^longs info (.info-array b)
-        next (.next doc first)]
-    (and (not= next tree/none)
-         (not= (inc (info-at info first info-end-line)) (info-at info next info-start-line)))))
 
-(defn- tight
-  "A list is tight when no blank line parts its items, nor the blocks of any of
-  them."
-  [^Blocks b ^long list-id]
-  (let [^jotdown.tree.Document doc (.document b)]
-    (loop [item (.first doc list-id)]
-      (if (= item tree/none)
-        true
-        (if (parted b item)
-          false
-          (let [loose (loop [block (.first doc item)]
-                        (cond
-                          (= block tree/none) false
-                          (parted b block) true
-                          :else (recur (.next doc block))))]
-            (if loose false (recur (.next doc item)))))))))
+
+
+
+
+
+
 
 ;; ---- The pass ----------------------------------------------------------------
 

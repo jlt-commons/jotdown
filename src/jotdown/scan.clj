@@ -81,7 +81,7 @@
 ;; (`is-punct`). The same 351 ranges as flowdown's data/punct.bin (Unicode 17),
 ;; which its npm package writes from the test its own parser makes, `\p{P}` and
 ;; `\p{S}`, so both parsers delimit emphasis alike.
-(def punct-codes
+(def unicode-punct
   [[0x00a1 0x00a9] [0x00ab 0x00ac] [0x00ae 0x00b1] [0x00b4 0x00b4] [0x00b6 0x00b8] [0x00bb 0x00bb]
    [0x00bf 0x00bf] [0x00d7 0x00d7] [0x00f7 0x00f7] [0x02c2 0x02c5] [0x02d2 0x02df] [0x02e5 0x02eb]
    [0x02ed 0x02ed] [0x02ef 0x02ff] [0x0375 0x0375] [0x037e 0x037e] [0x0384 0x0385] [0x0387 0x0387]
@@ -147,7 +147,7 @@
 (def ^:private punct
   "Unicode's punctuation past ASCII (general categories P and S), as sorted
   ranges: first and last code point, a pair each."
-  (let [ranges punct]
+  (let [ranges unicode-punct]
     (long-array (mapcat identity ranges))))
 
 (defn punct-range? "Whether the code point is in a punctuation range, searched by halves."
@@ -398,6 +398,22 @@
                         i
                         (recur (inc i))))))
                 -1)))))
+
+(defn stop-until "Where the inline pass stops next in `text` from `from` before `to`:
+  a byte that can mean something there, or -1."
+  ^long [^bytes text ^long from ^long to ^longs table]
+  (native ^:hold-gc [^bytes text ^long from ^long to ^longs table]
+          (loop [i from]
+            (if (< i to)
+              (let [c (aget text i)]
+                (if (zero? (aget table (bit-and c 0xff)))
+                  (recur (inc i))
+                  (let [wants (if (== c 119) 119 (if (== c 58) 47 (if (== c 33) 91 0)))]
+                    (if (or (zero? wants)
+                            (and (< (inc i) to) (== (aget text (inc i)) wants)))
+                      i
+                      (recur (inc i))))))
+              -1))))
 
 (defn trimmed "`text` without the spaces, tabs and line endings at its two ends: where it
   starts and ends, packed by `pack`."
@@ -699,28 +715,54 @@
                           (recur (inc e))
                           (- e start)))
                 end (+ start count)
-                before (char-code-before text start)
-                after (char-code-at text end n)
-                space-before (whitespace-code? before)
-                space-after (whitespace-code? after)
-                punct-before (punct-code? before punct)
-                punct-after (punct-code? after punct)
-                word (or (== mark 95) (and (== mark 126) (== count 1)))
-                parted-before (or punct-before
-                                  (and (not word) (cjk-code? before)
-                                       (not (in-codes? after closing-codes))))
-                parted-after (or punct-after
-                                 (and (not word) (cjk-code? after)
-                                      (not (in-codes? before opening-codes))))
-                left (and (not space-after) (or (not punct-after) space-before parted-before))
-                right (and (not space-before) (or (not punct-before) space-after parted-after))
-                opens (if word (and left (or (not right) punct-before)) left)
-                closes (if word (and right (or (not left) punct-after)) right)
-                delim (and (or opens closes) (not (and (== mark 126) (> count 2))))]
-            (bit-or count
-                    (bit-shift-left (if opens 1 0) 24)
-                    (bit-shift-left (if closes 1 0) 25)
-                    (bit-shift-left (if delim 1 0) 26)))))
+                before-raw (if (== start 0) 10 (bit-and (aget text (dec start)) 0xff))
+                after-raw (if (< end n) (bit-and (aget text end) 0xff) 10)]
+            (if (and (< before-raw 0x80) (< after-raw 0x80))
+              (let [before before-raw
+                    after after-raw
+                    space-before (or (== before 9) (== before 10) (== before 12)
+                                     (== before 13) (== before 32))
+                    space-after (or (== after 9) (== after 10) (== after 12)
+                                    (== after 13) (== after 32))
+                    punct-before (or (<= 33 before 47) (<= 58 before 64)
+                                     (<= 91 before 96) (<= 123 before 126))
+                    punct-after (or (<= 33 after 47) (<= 58 after 64)
+                                    (<= 91 after 96) (<= 123 after 126))
+                    word (or (== mark 95) (and (== mark 126) (== count 1)))
+                    left (and (not space-after)
+                              (or (not punct-after) space-before punct-before))
+                    right (and (not space-before)
+                               (or (not punct-before) space-after punct-after))
+                    opens (if word (and left (or (not right) punct-before)) left)
+                    closes (if word (and right (or (not left) punct-after)) right)
+                    delim (and (or opens closes) (not (and (== mark 126) (> count 2))))]
+                (bit-or count
+                        (bit-shift-left (if opens 1 0) 24)
+                        (bit-shift-left (if closes 1 0) 25)
+                        (bit-shift-left (if delim 1 0) 26)))
+              (let [before (char-code-before text start)
+                    after (char-code-at text end n)
+                    space-before (whitespace-code? before)
+                    space-after (whitespace-code? after)
+                    punct-before (punct-code? before punct)
+                    punct-after (punct-code? after punct)
+                    word (or (== mark 95) (and (== mark 126) (== count 1)))
+                    parted-before (or punct-before
+                                      (and (not word) (cjk-code? before)
+                                           (not (in-codes? after closing-codes))))
+                    parted-after (or punct-after
+                                     (and (not word) (cjk-code? after)
+                                          (not (in-codes? before opening-codes))))
+                    left (and (not space-after) (or (not punct-after) space-before parted-before))
+                    right (and (not space-before) (or (not punct-before) space-after parted-after))
+                    opens (if word (and left (or (not right) punct-before)) left)
+                    closes (if word (and right (or (not left) punct-after)) right)
+                    delim (and (or opens closes) (not (and (== mark 126) (> count 2))))]
+                (bit-or count
+                        (bit-shift-left (if opens 1 0) 24)
+                        (bit-shift-left (if closes 1 0) 25)
+                        (bit-shift-left (if delim 1 0) 26)))))))
+
 
 (defn line-rule? "Whether the line `text` from `start` to `end` is a thematic break: three or
   more of its first byte (a mark), and nothing else but spaces and tabs."
