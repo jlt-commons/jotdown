@@ -368,7 +368,7 @@
   (text [this ^long start ^long end]
     (let [edge (alength bytes)]
       (if (< start edge)
-        (if (and (<= 0 start) (<= end edge))
+        (if (and (<= 0 start) (<= start end) (<= end edge))
           (String. ^bytes (Arrays/copyOfRange bytes start end))
           "")
         (.string own (- start edge) (- end edge)))))
@@ -436,10 +436,13 @@
   (let [cut (if (< (.length text) most) text (subs text 0 most))
         bytes (.getBytes cut)
         room (if (< (alength bytes) short-limit) inline block)
-        n (+ (quot (alength bytes) room) 32)]
-    (Document. (arena n) (arena n) (arena n) (arena n) (arena n) (arena n)
-               (arena n) (arena n) (arena n) (arena n) (arena n)
-               0 cut bytes (buffer 0) [] [])))
+        n (+ (quot (alength bytes) room) 32)
+        doc (Document. (arena n) (arena n) (arena n) (arena n) (arena n) (arena n)
+                       (arena n) (arena n) (arena n) (arena n) (arena n)
+                       0 cut bytes (buffer 0) [] [])]
+    ;; The root, whose children are the document's blocks.
+    (.make doc (kind :document 0) 0 0)
+    doc))
 
 ;; ---- A node, as its reader walks it ---------------------------------------
 

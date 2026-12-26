@@ -235,6 +235,20 @@
               (recur (inc i)))
             -1))))))
 
+(defn find-until
+  "Where `byte` is in `text` from `from` on and before `to`, or -1."
+  ^long [^bytes text ^long from ^long to ^long byte]
+  (native [^bytes text ^long from ^long to ^long byte]
+    (let [to (min to (alength text))]
+      (if (>= from to)
+        -1
+        (loop [i from]
+          (if (< i to)
+            (if (== (aget text i) byte)
+              i
+              (recur (inc i)))
+            -1))))))
+
 (defn line-end
   "Where the line that holds `text[from]` ends: at its `\\n` or `\\r`, or -1."
   ^long [^bytes text ^long from]

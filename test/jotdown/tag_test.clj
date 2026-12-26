@@ -4,7 +4,8 @@
 
 (defn- end-of
   [text]
-  (tag/html (.getBytes text) 0))
+  (let [bytes (.getBytes text)]
+    (tag/html bytes 0 (alength bytes))))
 
 (deftest tags-are-read-by-their-shape
   (is (= 3 (end-of "<a>x")))
