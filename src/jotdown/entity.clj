@@ -2,15 +2,13 @@
   "Character references (`&amp;`, `&#35;`, `&#x22;`) and backslash escapes,
   decoded.
 
-  The named references are a table of data,
-  every name with its code points, as flowdown's crate reads it), searched as
-  it is. The few a model writes are known without it."
-  (:require [clojure.java.io :as io]
-            [clojure.string :as str]
-            [jotdown.entities :refer [table]]
+  The named references are a table of data (`jotdown.entities`, every name with
+  its code points, as flowdown's crate reads it), searched as it is. The few a
+  model writes are known without it."
+  (:require [jotdown.entities :refer [table]]
             [jotdown.scan :as scan]
             [jotdown.tree :as tree]
-            [jolt.native :refer [native defnative]])
+            [jolt.native :refer [native]])
   (:import [java.util Arrays]))
 
 (defn- push-point

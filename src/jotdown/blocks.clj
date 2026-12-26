@@ -508,11 +508,13 @@
           bullet? (or (== first0 42) (== first0 43) (== first0 45))
           ^long digits (if bullet? rs
                           (loop [^long i rs]
-                            (if (and (< i end0) (scan/is-ascii-digit (aget bytes i)))
+                            (if (and (< i end0)
+                                     (let [c (aget bytes i)]
+                                       (and (<= 48 c 57))))
                               (recur (inc i))
                               i)))
           ^long n (if bullet? 1 (- digits rs))
-          ^long delimiter (if bullet? 0 (byte-at bytes end0 digits))
+          ^long delimiter (if bullet? 0 (if (< digits end0) (aget bytes digits) 0))
           valid? (or bullet?
                      (and (pos? n) (<= n 9)
                           (or (== delimiter 46) (== delimiter 41))))
@@ -528,17 +530,20 @@
               (and (< (+ rs len) end0)
                    (not (scan/is-space (aget bytes (+ rs len))))))
         :none
-        (let [empty (rest-is-blank bytes (+ rs len) end0)]
+        (let [empty (scan/all-space? bytes (+ rs len) end0)]
           (if (and (= t-paragraph (bit-and (aget (.nodes-array doc) (* container 11)) 0xff))
                    (or empty (and (not= 0 delimiter) (not= 1 list-number))))
             :none
             (let [^long marker-offset indent]
-              (.advance-next this)
+              (set! offset (long next))
+              (set! column (long next-column))
+              (set! partial-tab 0)
               (.advance this len true)
               (let [^long column0 column
                     ^long offset0 offset]
                 (while (and (< (- column column0) 5)
-                            (scan/is-space (byte-at bytes end0 offset)))
+                            (let [c (if (< (long offset) end0) (aget bytes (long offset)) 0)]
+                              (or (== c 32) (== c 9))))
                   (.advance this 1 true))
                 (let [^long spaces (- column column0)
                       ^long padding (if (and (<= 1 spaces 4) (< offset end0))
@@ -546,7 +551,8 @@
                                       (do (set! column column0)
                                           (set! offset offset0)
                                           (set! partial-tab 0)
-                                          (when (scan/is-space (byte-at bytes end0 offset))
+                                          (when (let [c (if (< (long offset) end0) (aget bytes (long offset)) 0)]
+                                                  (or (== c 32) (== c 9)))
                                             (.advance this 1 true))
                                           (inc len)))]
                   (.close-unmatched this)

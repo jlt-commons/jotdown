@@ -232,7 +232,7 @@
 
 (def ^:private estimate-weights
   "Per-byte score for the inline node estimate, twice the nodes a byte's stop
-  tends to make; 5 marks, 6 colon, 7 bang, 8 w need the next byte."
+  tends to make; 5 marks a mark run, whose next byte says whether it goes on."
   (let [t (byte-array 256)]
     (aset t 10 3)
     (aset t 96 2)
@@ -254,9 +254,9 @@
   "A cheap estimate of the nodes the inline pass will push for the inline blocks
   under the root, from the stop bytes in their text: the spans count too. Only
   the start of each block is scanned, scaled to its length."
-  ^long [^longs nodes ^long count ^bytes source ^longs table ^bytes own ^long own-len
+  ^long [^longs nodes ^long count ^bytes source ^bytes own ^long own-len
          ^long t-paragraph ^long t-heading ^long t-row]
-  (native ^:hold-gc [^longs nodes ^long count ^bytes source ^longs table ^bytes own ^long own-len
+  (native ^:hold-gc [^longs nodes ^long count ^bytes source ^bytes own ^long own-len
                      ^long t-paragraph ^long t-heading ^long t-row ^bytes estimate-weights]
     (let [edge (alength source)]
       (loop [id 0 score 0]

@@ -32,18 +32,18 @@
 (def ^:private by-name
   (into {} (map (fn [[name :as form]] [name form])) forms))
 
-(def ^:private f-note ["NOTE" :callout 0])
-(def ^:private f-tip ["TIP" :callout 1])
-(def ^:private f-important ["IMPORTANT" :callout 2])
-(def ^:private f-warning ["WARNING" :callout 3])
-(def ^:private f-caution ["CAUTION" :callout 4])
-(def ^:private f-steps ["STEPS" :steps 0])
-(def ^:private f-tabs ["TABS" :tabs 0])
-(def ^:private f-stats ["STATS" :stats 0])
-(def ^:private f-pros ["PROS" :pros 0])
-(def ^:private f-cons ["CONS" :cons 0])
-(def ^:private f-details ["DETAILS" :details 0])
-(def ^:private f-sources ["SOURCES" :sources 0])
+(def ^:private f-note ["NOTE" :callout 0 (tree/kind :callout 0)])
+(def ^:private f-tip ["TIP" :callout 1 (tree/kind :callout 1)])
+(def ^:private f-important ["IMPORTANT" :callout 2 (tree/kind :callout 2)])
+(def ^:private f-warning ["WARNING" :callout 3 (tree/kind :callout 3)])
+(def ^:private f-caution ["CAUTION" :callout 4 (tree/kind :callout 4)])
+(def ^:private f-steps ["STEPS" :steps 0 (tree/kind :steps 0)])
+(def ^:private f-tabs ["TABS" :tabs 0 (tree/kind :tabs 0)])
+(def ^:private f-stats ["STATS" :stats 0 (tree/kind :stats 0)])
+(def ^:private f-pros ["PROS" :pros 0 (tree/kind :pros 0)])
+(def ^:private f-cons ["CONS" :cons 0 (tree/kind :cons 0)])
+(def ^:private f-details ["DETAILS" :details 0 (tree/kind :details 0)])
+(def ^:private f-sources ["SOURCES" :sources 0 (tree/kind :sources 0)])
 
 (defn- name-is?
   "Whether `text` from `from` to `to` is `name`, ASCII, in any case."
@@ -184,7 +184,7 @@
                     (when after
                       (.unlink doc next)
                       (.append doc quote next)))))
-              (.set-kind doc quote (tree/kind tag payload))
+              (.set-kind doc quote (nth kind 3))
               (when-not body
                 (.set-extra doc quote (+ base start) (+ base end)))
               (when empty

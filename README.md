@@ -66,9 +66,10 @@ what it had to change into. The scans that run over the bytes (`find`,
 in a built binary and to MIR-compiled code under `jolt run`.
 
 The tables — the 2,125 named character references and Unicode's punctuation
-ranges — are data under `jotdown.scan/unicode-punct`, readable, the same 351 ranges as its `punct.bin`). The specification fixtures come from flowdown's `spec/` under
-`test/resources/jotdown/spec/` with their licences (CommonMark's CC BY-SA 4.0,
-cmark-gfm's BSD 2-Clause).
+ranges — are data in `jotdown.entities` and `jotdown.scan/unicode-punct`,
+readable, the same 351 ranges as flowdown's `punct.bin`. The specification
+fixtures come from flowdown's `spec/` under `test/resources/jotdown/spec/`
+with their licences (CommonMark's CC BY-SA 4.0, cmark-gfm's BSD 2-Clause).
 
 ## Tests
 

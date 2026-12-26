@@ -23,7 +23,8 @@
             [jotdown.scan :as scan]
             [jotdown.tag :as tag]
             [jotdown.tree :as tree]
-            [jotdown.widgets.tags :as wtags])
+            [jotdown.widgets.tags :as wtags]
+            [jolt.native :refer [native]])
   (:import [java.util Arrays]))
 
 ;; ---- Stacks ----------------------------------------------------------------
@@ -61,6 +62,24 @@
   "Room in a stack the first time it is used: a block's inlines seldom nest
   deeper."
   16)
+
+(defn- stack-push-delim
+  "The delimiter at `at` of `delims`: `node`, `mark`, `cnt` marks, `flags` from
+  classify-delims; the count one more."
+  ^long [^longs delims ^long at ^long node ^long mark ^long cnt ^long flags]
+  (native ^:hold-gc [^longs delims ^long at ^long node ^long mark ^long cnt ^long flags]
+    (let [b0 (* at 8)
+          prev (if (== at 0) -1 (dec at))]
+      (if (> at 0) (aset delims (+ (* prev 8) 7) at) 0)
+      (aset delims b0 node)
+      (aset delims (+ b0 1) mark)
+      (aset delims (+ b0 2) cnt)
+      (aset delims (+ b0 3) cnt)
+      (aset delims (+ b0 4) (if (== 0 (bit-and flags 1)) 0 1))
+      (aset delims (+ b0 5) (if (== 0 (bit-and flags 2)) 0 1))
+      (aset delims (+ b0 6) prev)
+      (aset delims (+ b0 7) -1)
+      (inc at))))
 
 (deftype Stacks [^:unsynchronized-mutable ^longs delims ^:unsynchronized-mutable ^long delim-count
                  ^:unsynchronized-mutable ^longs brackets ^:unsynchronized-mutable ^long bracket-count
@@ -191,7 +210,8 @@
                  ^:unsynchronized-mutable ^longs brackets
                  ^:unsynchronized-mutable ^long bracket-count
                  ^:unsynchronized-mutable ^long spent
-                 ^:unsynchronized-mutable ^long live]
+                 ^:unsynchronized-mutable ^long live
+                 ^long has-defs]
   Object
   (document [this] doc)
   (definitions [this] refs)
@@ -200,6 +220,7 @@
   (source [this] text)
   (widgets [this] widgets)
   (stops [this] table)
+  (has-defs [this] has-defs)
   (push-node [this kept ^long start ^long end]
     (let [^long s (+ (long base) start)
           ^long e (+ (long base) end)]
@@ -289,20 +310,8 @@
                               (set! delims grown)
                               (set! (.delims stacks) grown)
                               grown)
-                            delims0)
-                ^long b0 (* at d-size)
-                ^long prev (if (zero? at) no (dec at))]
-            (when (pos? at)
-              (aset ds (+ (* prev d-size) d-next) at))
-            (aset ds b0 node)
-            (aset ds (+ b0 1) mark)
-            (aset ds (+ b0 2) cnt)
-            (aset ds (+ b0 3) cnt)
-            (aset ds (+ b0 4) (if (zero? (bit-and flags 1)) 0 1))
-            (aset ds (+ b0 5) (if (zero? (bit-and flags 2)) 0 1))
-            (aset ds (+ b0 6) prev)
-            (aset ds (+ b0 7) no)
-            (set! delim-count (inc at)))
+                            delims0)]
+            (set! delim-count (stack-push-delim ds at node mark cnt flags)))
           (set! apart 1)
           (set! pos end)
           (set! from end)))
@@ -489,8 +498,8 @@
                             (set! (.brackets stacks) grown)
                             grown)
                           brackets0)
-              ^long base0 (* at2 b-size)
-              ^long dcount delim-count]
+              ^long dcount delim-count
+              ^long base0 (* at2 b-size)]
           (when (pos? at2)
             (aset bs (+ (* (dec at2) b-size) b-followed) 1))
           (aset bs base0 node)
@@ -608,29 +617,27 @@
                 (set! link-ts -1))
               (inc end)))))))
   (named [this ^long opener ^long start]
-    (if (refs/none? refs)
-      -1
-      (let [^bytes bs text
-            ^longs brs brackets
-            label (link/label-end bs (inc start))
-            key (cond
-                  (and label (> (- label start) 3))
-                  (String. ^bytes (Arrays/copyOfRange bs (+ start 2) (dec label)))
-                  (or (nil? label) (<= (- label start) 3))
-                  (when (zero? (aget brs (+ (* opener b-size) b-followed)))
-                    (String. ^bytes (Arrays/copyOfRange bs (aget brs (+ (* opener b-size) b-at)) start)))
-                  :else nil)]
-        (if-let [definition (when key (refs/get-def refs key))]
-          (let [dest (:dest definition)
-                title (:title definition)]
-            (set! link-ds (nth dest 0))
-            (set! link-de (nth dest 1))
-            (if title
-              (do (set! link-ts (nth title 0))
-                  (set! link-te (nth title 1)))
-              (set! link-ts -1))
-            (if label (long label) (inc start)))
-          -1))))
+    (let [^bytes bs text
+          ^longs brs brackets
+          label (link/label-end bs (inc start))
+          key (cond
+                (and label (> (- label start) 3))
+                (String. ^bytes (Arrays/copyOfRange bs (+ start 2) (dec label)))
+                (or (nil? label) (<= (- label start) 3))
+                (when (zero? (aget brs (+ (* opener b-size) b-followed)))
+                  (String. ^bytes (Arrays/copyOfRange bs (aget brs (+ (* opener b-size) b-at)) start)))
+                :else nil)]
+      (if-let [definition (when key (refs/get-def refs key))]
+        (let [dest (:dest definition)
+              title (:title definition)]
+          (set! link-ds (nth dest 0))
+          (set! link-de (nth dest 1))
+          (if title
+            (do (set! link-ts (nth title 0))
+                (set! link-te (nth title 1)))
+            (set! link-ts -1))
+          (if label (long label) (inc start)))
+        -1)))
   (close [this]
     (let [^long start0 pos]
       (if (zero? bracket-count)
@@ -648,7 +655,10 @@
                           (let [^long e (if (== 40 (scan/byte-of text (inc start0)))
                                           (.inline-link this (inc start0))
                                           -1)]
-                            (if (>= e 0) e (.named this at2 start0))))]
+                            (cond
+                              (>= e 0) e
+                              (== 1 has-defs) (.named this at2 start0)
+                              :else -1)))]
           (if (< end 0)
             (set! pos (inc start0))
             (let [^jotdown.tree.Document d doc
@@ -1103,7 +1113,8 @@
                   (+ (.base in) start) (.edge in) parent (.stops in) (.widgets in)
                   (.marks in) 0 0 runs-unread runs-unread no-single-none 0 0 (inc (.depth in)) -1
                   0 0 -1 -1
-                  (.delims-array st) 0 (.brackets-array st) 0 0 0))))
+                  (.delims-array st) 0 (.brackets-array st) 0 0 0
+                  (.has-defs in)))))
 
 (defn- find-span-end
   "Where the next `]{` is, from `at` on, or -2 when there is none."
@@ -1303,7 +1314,8 @@
         (let [^Inline in (Inline. d definitions footnotes stacks bytes base edge parent tbl widgets
                                   marks first 0 runs-unread runs-unread no-single-none 0 0 0 -1
                                   0 0 -1 -1
-                                  (.delims-array stacks) 0 (.brackets-array stacks) 0 0 0)]
+                                  (.delims-array stacks) 0 (.brackets-array stacks) 0 0 0
+                                  (if (refs/none? definitions) 0 1))]
           (.run in)))))
   (paragraph [this ^long node ^long span made]
     (let [^jotdown.tree.Document d doc
@@ -1460,7 +1472,7 @@
         ^Walk walk (Walk. doc definitions footnotes stacks flags marks table (:widgets reads)
                           old (+ (alength source) (.length old)) (alength source) nil)]
     ;; Room for the inlines: an estimate from the stops in the blocks' text.
-    (let [est (tree/inline-estimate (.nodes-array doc) blocks source table
+    (let [est (tree/inline-estimate (.nodes-array doc) blocks source
                                     (.bytes-array old) (.length old)
                                     t-paragraph t-heading t-row)]
       (.reserve doc est))
