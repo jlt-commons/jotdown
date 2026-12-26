@@ -2,6 +2,14 @@
   (:require [clojure.test :refer [deftest is]]
             [jotdown.scan :as scan]))
 
+(defn- bytes-of
+  "A byte array of `values`, each narrowed to a byte as a byte array holds it."
+  [values]
+  (let [a (byte-array (count values))]
+    (dotimes [i (count values)]
+      (aset a i (nth values i)))
+    a))
+
 (deftest punctuation-is-unicodes-p-and-s
   (doseq [ch [\! \~ \u00a3 \u20ac \u00ab \u2014 \u3001 (char 0x1f600) \u2192]]
     (is (scan/is-punct ch) (str ch)))
@@ -28,7 +36,7 @@
   (doseq [len (range 100)
           place (range len)
           :let [text (byte-array (repeat len (byte 97)))]]
-    (aset-byte text place (int \>))
+    (aset text place (int \>))
     (doseq [from (range (inc place))]
       (is (= place (scan/find text from (int \>))) (str len " " place " " from)))
     (is (= -1 (scan/find text (inc place) (int \>)))))
@@ -40,9 +48,9 @@
           place (range len)
           ending [10 13]
           ;; Tabs, and bytes with their top bit set, stand around it: neither ends a line.
-          :let [text (byte-array (map (fn [at] (byte (nth [\tab 97 0xc3 0x0e] (mod at 4))))
-                                      (range len)))]]
-    (aset-byte text place ending)
+          :let [text (bytes-of (map (fn [at] (nth [9 97 0xc3 0x0e] (mod at 4)))
+                                     (range len)))]]
+    (aset text place ending)
     (is (= place (scan/line-end text 0)) (str len " " place))
     (is (= -1 (scan/line-end text (inc place))))))
 
@@ -54,26 +62,26 @@
     (doseq [[reads count] [[:commonmark 10] [:github 13] [:math 14]]
             :let [dollar (if (= 14 count) 97 36)]
             len (range 80)
-            :let [plain (byte-array (map (fn [at] (byte (nth [97 94 0xd0 59 32 dollar] (mod at 6))))
-                                         (range len)))]]
-      (is (= -1 (scan/stop plain 0 reads)) (str len))
+            :let [plain (bytes-of (map (fn [at] (nth [97 94 0xd0 59 32 dollar] (mod at 6)))
+                                       (range len)))]]
+      (is (= -1 (scan/stop plain 0 (scan/stop-tables reads))) (str len))
       (doseq [place (range len)
               mark (take count marks)
               :when (<= (+ place (alength mark)) len)
               :let [text (byte-array plain)]]
         (System/arraycopy mark 0 text place (alength mark))
-        (is (= place (scan/stop text 0 reads)) (str len " " place " " (vec mark)))
-        (is (= place (scan/stop text place reads)))))))
+        (is (= place (scan/stop text 0 (scan/stop-tables reads))) (str len " " place " " (vec mark)))
+        (is (= place (scan/stop text place (scan/stop-tables reads))))))))
 
 (deftest a-lines-end-and-its-first-angle-are-found-in-one-pass-as-in-two
   (doseq [len (range 80) end (range (inc len)) angle (range (inc len))
           ;; Tabs and bytes with their top bit set stand around the two.
-          :let [text (byte-array (map (fn [at] (byte (nth [9 97 0xc3 45] (mod at 4))))
-                                      (range len)))]]
-    (when (< end len) (aset-byte text end 10))
-    (when (< angle len) (aset-byte text angle (int \>)))
+          :let [text (bytes-of (map (fn [at] (nth [9 97 0xc3 45] (mod at 4)))
+                                     (range len)))]]
+    (when (< end len) (aset text end 10))
+    (when (< angle len) (aset text angle (int \>)))
     (let [line (scan/line-end text 0)
           found (scan/find text 0 (int \>))
           first (if (and (>= found 0) (or (< line 0) (< found line))) found -1)]
-      (is (= [line first] (scan/line-end-and text 0 (int \>)))
+      (is (= [line first] (scan/unpack (scan/line-end-and text 0 (int \>))))
           (str len " " end " " angle)))))
