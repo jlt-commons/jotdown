@@ -6,3 +6,5 @@ target/
 *.jpd
 .claude
 .opencode
+.clj-kondo/
+.lsp/
