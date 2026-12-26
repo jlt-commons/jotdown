@@ -41,10 +41,7 @@ those forms.
 
 ## Writing
 
-`html` turns a document into the HTML the specifications show for their
-examples. `hiccup` builds the same elements as plain Clojure data: vectors of
-`[:tag attrs? children...]`, maps, and strings. Elements are never serialized to
-markup strings, so a renderer such as Glimmer can draw them directly.
+`html` turns a document into HTML text, and `hiccup` builds the same elements as plain Clojure data using vectors in form of `[:tag attrs? children...]` for use with a renderer such as [glimmer-gtk](https://github.com/jolt-lang/glimmer-gtk).
 
 ```clojure
 (jd/html (jd/parse "# Title\n\n**bold**\n"))
@@ -103,12 +100,6 @@ jolt test                      # every namespace under test/
 jolt -M:test -n jotdown.core-test   # one namespace
 jolt -M:test -v jotdown.core-test/every-example-of-commonmark-reads-as-the-specification-says
 ```
-
-Each test of the Rust crate lives in its own namespace: the spec examples of
-CommonMark, GFM, the forms and the inlines corpus; the fuzz and linearity tests;
-the unit tests of the scanner, entities, tags, refs, notes, formulas, blocks,
-math, widgets, prompt and the widget exam. `test/jotdown/render_test.clj` covers
-the shared HTML and hiccup output.
 
 ## Licence
 
