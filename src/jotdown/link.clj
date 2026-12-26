@@ -55,7 +55,7 @@
               (== c 40) (recur (inc end) (inc depth))
               (and (== c 41) (zero? depth)) (done end depth)
               (== c 41) (recur (inc end) (dec depth))
-              (<= c 32) (done end depth)
+              (<= (bit-and 0xff c) 32) (done end depth)
               :else (recur (inc end) depth)))
           (done end depth))))))
 

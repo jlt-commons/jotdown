@@ -50,7 +50,7 @@
   (let [lines (str/split-lines spec)
         n (count lines)
         section-of (fn [line]
-                     (let [rest (str/replace-first line #"^#+ #" "")]
+                     (let [rest (str/replace-first line #"^#+ " "")]
                        (when (not= rest line) (str/trim rest))))
         ;; The lines of an example up to its `.`, then those of its HTML up to the
         ;; closing fence; each with its ending back, and where the next starts.
@@ -58,7 +58,7 @@
                      (loop [i from out []]
                        (if (and (< i n) (not (pred (str/trimr (nth lines i)))))
                          (recur (inc i) (conj out (str (untabs (nth lines i)) "\n")))
-                         [(str/join out) i])))]
+                         [(str/join out) (inc i)])))]
     (loop [i 0 number 0 section "" found []]
       (if (>= i n)
         found
@@ -73,8 +73,9 @@
                     number (inc number)
                     keep? (and (not= (str/blank? tag) extensions) (not= tag "tagfilter"))]
                 (recur k number section
-                       (cond->> found
-                         keep? (conj {:number number :section section
-                                      :markdown markdown :html html}))))
+                       (if keep?
+                         (conj found {:number number :section section
+                                      :markdown markdown :html html})
+                         found)))
               (recur (inc i) number section found))
             (recur (inc i) number (or (section-of line) section) found)))))))

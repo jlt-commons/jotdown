@@ -11,8 +11,8 @@
   "The examples that read otherwise than expected, each with what it gave."
   [examples dialect]
   (into []
-        (keep (fn [{:keys [number section markdown html expected]}]
-                (let [expected (or expected html)
+        (keep (fn [{:keys [number section markdown] :as example}]
+                (let [expected (:html example)
                       got (html (fd/parse-as markdown dialect))]
                   (when (not= got expected)
                     (str "# " number " " section

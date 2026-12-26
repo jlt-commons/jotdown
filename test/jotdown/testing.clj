@@ -123,7 +123,7 @@
   (.append out ">")
   (escape out (fd/text node))
   (.append out "</")
-  (.append out (str/first (str/split tag #" ")))
+  (.append out (first (str/split tag #" ")))
   (.append out ">"))
 
 (defn- block [node ^String tag ^StringBuilder out]
@@ -134,7 +134,7 @@
   (children-html node false out)
   (cr out)
   (.append out "</")
-  (.append out (str/first (str/split tag #" ")))
+  (.append out (first (str/split tag #" ")))
   (.append out ">\n"))
 
 (defn- children-html
@@ -164,9 +164,9 @@
             (.append out tag)
             (.append out ">\n")))
         (.append out "</tr>\n")
-        (when head (.append out "</thead>\n")))))
-  (when @body? (.append out "</tbody>\n"))
-  (.append out "</table>\n"))
+        (when head (.append out "</thead>\n"))))
+    (when @body? (.append out "</tbody>\n"))
+    (.append out "</table>\n")))
 
 (defn- link-html [node ^StringBuilder out]
   (let [image (= :image (fd/kind node))]
@@ -218,7 +218,7 @@
               (.append out "</li>\n"))
     :code-block (do (cr out)
                     (.append out "<pre><code")
-                    (when-let [language (some-> (fd/info node) (str/split #"\s+") first)]
+                    (when-let [language (first (remove str/blank? (str/split (fd/info node) #"\s+")))]
                       (.append out " class=\"language-")
                       (escape out language)
                       (.append out "\""))
@@ -226,7 +226,7 @@
                     (escape out (fd/text node))
                     (.append out "</code></pre>\n"))
     :html-block (do (cr out)
-                    (.append out ^String (str/trimr (fd/text node) "\n"))
+                    (.append out ^String (str/replace (fd/text node) #"\n+$" ""))
                     (.append out \newline))
     :table (table-html node out)
     :text (escape out (fd/text node))

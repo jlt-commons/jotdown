@@ -48,7 +48,7 @@
                     number (inc number)]
                 (recur k number (if (= "widgets" tag) (conj found [number markdown printed]) found)))
               (recur (inc i) number found))
-            (recur (inc i) number found))))))
+            (recur (inc i) number found)))))))
 
 (defn- quoted
   "`text` as JSON quotes it."
@@ -146,7 +146,7 @@
                             (line (inc depth) "else" out)
                             (walk (fd/children other) (+ depth 2) out)))
                         (when-not (#{:code-block :code :html :html-block} kind)
-                          (walk (fd/children node) (inc depth) out))))))))
+                          (walk (fd/children node) (inc depth) out)))))))
       (flush))))
 
 (defn outline
@@ -180,7 +180,7 @@
 
 (deftest any-text-is-a-document
   (let [started (System/nanoTime)
-        failed (loop [i 0 s 0x9e3779b97f4a7c15 failed []]
+        failed (loop [i 0 s -7046029254386353131 failed []]
                  (if (>= i 3000)
                    failed
                    (let [[n s] (let [s (next-random s)] [(mod s 60) s])

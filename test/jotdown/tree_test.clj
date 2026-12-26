@@ -42,7 +42,7 @@
       (outline doc))))
 
 (deftest pieces-put-together-at-random-are-read
-  (loop [i 0 s 0x9e3779b97f4a7c15]
+  (loop [i 0 s -7046029254386353131]
     (when (< i 6000)
       (let [[n s] (below s 24)
             [text s] (loop [j 0 text (StringBuilder.) s s]

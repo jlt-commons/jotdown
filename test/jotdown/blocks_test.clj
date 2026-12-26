@@ -21,7 +21,7 @@
     (doseq [[text blocks] cases
             :let [doc (fd/parse text)]]
       (is (= blocks (count (fd/children (fd/root doc)))) (pr-str text))
-      (let [quoted (str "> " (str/replace (str/trimr text "\n") "\n" "\n> "))
+      (let [quoted (str "> " (str/replace (str/replace text #"\n+$" "") "\n" "\n> "))
             quote (fd/first-child (fd/root (fd/parse quoted)))]
         (is (= blocks (count (fd/children quote))) (pr-str quoted))))))
 

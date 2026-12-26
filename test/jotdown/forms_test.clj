@@ -28,7 +28,7 @@
     (if-not (fd/form? child)
       (forms-in child depth out)
       (let [kind (fd/kind child)
-            name (if (= :callout kind) (name (fd/callout child)) (name kind))]
+            name (if (= :callout kind) (str "callout " (name (fd/callout child))) (name kind))]
         (.append out (str (indent-of depth) name))
         (when-not (str/blank? (fd/title child))
           (.append out (str " \"" (fd/title child) "\"")))
@@ -128,13 +128,13 @@
   (is (= "p(strike(\"gone\") \" and \" strike(\"one\"))" (read "~~gone~~ and ~one~\n"))))
 
 (deftest no-marker-is-longer-than-the-longest-looked-for
-  (is (= (apply max (map (fn [[name]] (count name)) (forms/forms)))
-         (forms/longest))))
+  (is (= (apply max (map (fn [[name _ _]] (count name)) forms/forms))
+         forms/longest)))
 
 (deftest the-markers-read-are-the-specifications
-  (let [read (mapv (fn [[name kind]]
-                     [name (if (= :callout (first kind)) "callout" (name (first kind)))])
-                   (forms/forms))]
+  (let [read (mapv (fn [[marker tag _]]
+                     [marker (if (= :callout tag) "callout" (name tag))])
+                   forms/forms)]
     (is (= read (markers)) "forms.clj's forms against the forms spec's table")))
 
 (deftest every-case-of-the-forms-reads-as-the-specification-says
@@ -145,7 +145,7 @@
                                (let [got (forms-of (fd/parse markdown))]
                                  (when (not= got html)
                                    (str "# " number " " section "\n" markdown
-                                        "\n  expected\n" html "  got\n" got)))))
+                                        "\n  expected " (pr-str html) "\n  got      " (pr-str got))))))
                        cases)]
       (is (empty? failed)
           (str (count failed) " failed:\n" (str/join "\n" failed))))))

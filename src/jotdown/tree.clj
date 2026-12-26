@@ -228,6 +228,25 @@
 
   (aligns-vector [this] aligns)
 
+  (grow-to [this ^long cap]
+    (set! kinds (Arrays/copyOf kinds cap))
+    (set! span-s (Arrays/copyOf span-s cap))
+    (set! span-e (Arrays/copyOf span-e cap))
+    (set! extra-s (Arrays/copyOf extra-s cap))
+    (set! extra-e (Arrays/copyOf extra-e cap))
+    (set! nums (Arrays/copyOf nums cap))
+    (set! parents (Arrays/copyOf parents cap))
+    (set! prevs (Arrays/copyOf prevs cap))
+    (set! nexts (Arrays/copyOf nexts cap))
+    (set! firsts (Arrays/copyOf firsts cap))
+    (set! lasts (Arrays/copyOf lasts cap))
+    this)
+
+  (reserve-exact [this ^long free]
+    (when (> (+ count free) (alength kinds))
+      (.grow-to this (+ count free)))
+    this)
+
   (grow [this ^long free]
     (let [cap (max (+ count free) (* 2 (alength kinds)) 32)]
       (set! kinds (Arrays/copyOf kinds cap))
@@ -291,6 +310,16 @@
     (aset extra-s id start)
     (aset extra-e id end)
     this)
+
+  (set-parent [this ^long id ^long v] (aset parents id v) this)
+
+  (set-prev [this ^long id ^long v] (aset prevs id v) this)
+
+  (set-next [this ^long id ^long v] (aset nexts id v) this)
+
+  (set-first [this ^long id ^long v] (aset firsts id v) this)
+
+  (set-last [this ^long id ^long v] (aset lasts id v) this)
 
   (make [this ^long kept ^long start ^long end]
     (when (== count (alength kinds))
@@ -411,7 +440,7 @@
 
   (push-title [this ^long start ^long end]
     (set! titles (conj titles [start end]))
-    (count titles))
+    (clojure.core/count titles))
 
   (title [this ^long at]
     (nth titles at nil))
@@ -461,39 +490,42 @@
   (payload [this] (payload-of (.kind doc id)))
 
   (text [this]
-    (if (own-text? (.tag doc id))
+    (if (own-text? (name-of (.kind doc id)))
       (.text doc (.span-start doc id) (.span-end doc id))
       ""))
 
+  (span-text [this]
+    (.text doc (.span-start doc id) (.span-end doc id)))
+
   (info [this]
-    (if (= :code-block (.tag doc id))
+    (if (= :code-block (name-of (.kind doc id)))
       (.text doc (.extra-start doc id) (.extra-end doc id))
       ""))
 
   (dest [this]
-    (let [tag (.tag doc id)]
-      (if (or (= :link tag) (= :image tag))
+    (let [k (name-of (.kind doc id))]
+      (if (or (= :link k) (= :image k))
         (.text doc (.extra-start doc id) (.extra-end doc id))
         "")))
 
   (title [this]
-    (let [tag (.tag doc id)]
+    (let [k (name-of (.kind doc id))]
       (cond
-        (or (= :link tag) (= :image tag))
+        (or (= :link k) (= :image k))
         (let [at (dec (.num doc id))]
           (if (neg? at)
             ""
             (let [[start end] (.title doc at)]
               (.text doc start end))))
-        (form? tag) (.text doc (.extra-start doc id) (.extra-end doc id))
+        (form? k) (.text doc (.extra-start doc id) (.extra-end doc id))
         :else "")))
 
   (name [this]
-    (let [tag (.tag doc id)]
+    (let [k (name-of (.kind doc id))]
       (cond
-        (or (= :component tag) (= :logic tag))
+        (or (= :component k) (= :logic k))
         (.text doc (.extra-start doc id) (.extra-end doc id))
-        (= :color tag)
+        (= :color k)
         (let [hue (dec (.num doc id))]
           (if (and (<= 0 hue) (< hue (count palette)))
             (nth palette hue)
@@ -503,10 +535,10 @@
   (start [this] (.num doc id))
 
   (aligns [this]
-    (if (= :table (.tag doc id))
+    (if (= :table (name-of (.kind doc id)))
       (let [first (.num doc id)
             columns (.extra-start doc id)]
-        (into [] (take columns) (drop first (.aligns-vector doc))))
+        (mapv #(nth aligns %) (take columns (drop first (.aligns-vector doc)))))
       []))
 
   (first-child [this]

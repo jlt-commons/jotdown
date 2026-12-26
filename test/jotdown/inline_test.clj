@@ -9,7 +9,7 @@
 (defn- read
   "A text read as a reply, as HTML, without the paragraph around it."
   [text]
-  (let [html (str/trimr (html (fd/parse text)) "\n")]
+  (let [html (str/replace (html (fd/parse text)) #"\n+$" "")]
     (or (and (.startsWith ^String html "<p>")
              (.endsWith ^String html "</p>")
              (subs html 3 (- (.length html) 4)))

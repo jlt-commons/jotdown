@@ -131,7 +131,7 @@
                               (if (or html opens (empty? start))
                                 ::none
                                 (do (.append body \newline)
-                                    (.append body ^String (str/trimr own "\r"))
+                                    (.append body ^String (str/replace own #"\r+$" ""))
                                     (recur more))))
                             ::none)
                           (.toString body)))]

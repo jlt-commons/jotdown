@@ -45,7 +45,8 @@
         _ (run! require found)
         summary (if (seq vars)
                   (t/test-vars (map resolve vars))
-                  (reduce (fn [acc ns] (merge-with + acc (t/run-tests ns)))
+                  (reduce (fn [acc ns]
+                            (merge-with + acc (select-keys (t/run-tests ns) [:test :pass :fail :error])))
                           {:test 0 :pass 0 :fail 0 :error 0}
                           found))
         {:keys [fail error]} summary]

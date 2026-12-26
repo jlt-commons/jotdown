@@ -16,21 +16,21 @@
 
 (defn stop
   "Where a label that starts at `start` can end: the first `]` or blank from
-  there, or the text's end."
-  [^bytes text start]
-  (let [n (alength text)]
-    (loop [i start]
-      (if (and (< i n)
-               (let [c (aget text i)]
-                 (not (or (== c 93) (scan/is-blank c)))))
-        (recur (inc i))
-        i))))
+  there, or the text's end (`end` when given)."
+  ([^bytes text start] (stop text start (alength text)))
+  ([^bytes text start end]
+   (loop [i start]
+     (if (and (< i end)
+              (let [c (aget text i)]
+                (not (or (== c 93) (scan/is-blank c)))))
+       (recur (inc i))
+       i))))
 
 (defn label
   "The label of a footnote whose `[^` is right before `start`, ended at `stop`:
   at a `]`, with a character and no blank."
   [^bytes text start stop]
-  (when (and (< start stop) (<= stop (alength text)) (== 93 (aget text stop)))
+  (when (and (< start stop) (< stop (alength text)) (== 93 (aget text stop)))
     (String. ^bytes (Arrays/copyOfRange text start stop))))
 
 (defn none?

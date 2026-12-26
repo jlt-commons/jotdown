@@ -9,8 +9,7 @@
   any callout's."
   [text]
   (into []
-        (comp (remove #(= % "KIND"))
-              (map #(str/first (str/split % #"\]"))))
+        (comp (map #(first (str/split % #"\]"))) (remove #(= % "KIND")))
         (rest (str/split text #"\[!"))))
 
 (defn- examples
@@ -36,7 +35,7 @@
 
 (deftest every-form-read-is-taught-and-every-marker-taught-is-read
   (let [taught (markers (fd/prompt))]
-    (doseq [[name] (forms/forms)]
+    (doseq [[name _ _] forms/forms]
       (is (some? (some #{name} taught)) (str "[!" name "] is read but not taught")))
     (doseq [name taught]
       (is (some? (forms/form name)) (str "[!" name "] is taught but not read")))))
@@ -45,7 +44,7 @@
   (let [examples (examples)]
     (is (>= (count examples) 3) (pr-str examples))
     (doseq [example examples
-            :let [shown (first (forms/form (str/first (markers example))))
+            :let [shown (nth (forms/form (first (markers example))) 1)
                   doc (fd/parse example)
                   first (first (fd/blocks doc))]]
       (is (= shown (fd/kind first)) example)

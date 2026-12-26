@@ -241,7 +241,7 @@
   (let [^longs info (.info-array b)
         id (.node-count (.document b))]
     (when (> (* (inc id) info-size) (alength info))
-      (set! (.info-array b) (Arrays/copyOf info (* info-size (max (* 2 (inc id)) (+ id 32))))))
+      (set! (.info b) (Arrays/copyOf info (* info-size (max (* 2 (inc id)) (+ id 32))))))
     (let [^longs info (.info-array b)
           at (* id info-size)]
       (aset info (+ at info-open) 1)
@@ -719,8 +719,12 @@
                 (cond
                   (>= i end) false
                   (let [c (aget bytes i)] (and (not= c mark) (not (scan/is-space c)))) true
-                  :else (recur (inc i))))]
-    (if (or other (< (scan/run-at bytes from mark) 3))
+                  :else (recur (inc i))))
+        marks (loop [i from n 0]
+                (if (< i end)
+                  (recur (inc i) (if (== mark (aget bytes i)) (inc n) n))
+                  n))]
+    (if (or other (< marks 3))
       :none
       (do (close-unmatched b)
           (add b (tree/kind :rule 0))
@@ -1043,7 +1047,7 @@
         (loop [end (alength text) blank 0]
           (if (pos? end)
             (let [line-start (inc (or (last-index-of text 10 (- end 2)) -1))]
-              (if (every? #(not (scan/is-blank (aget text %))) (range line-start end))
+              (if (some #(not (scan/is-blank (aget text %))) (range line-start end))
                 [end blank]
                 (recur line-start (inc blank))))
             [end blank]))]
